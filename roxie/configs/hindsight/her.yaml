@@ -1,0 +1,6 @@
+# Hindsight Experience Replay: an env with a `GoalSpec` and an off-policy agent only;
+# see docs/training.md#hindsight-replay.
+_target_: roxie.utils.hindsight.HindsightGoals
+# The paper's k: hindsight goals per original one, so 4 relabels 4 draws in 5.
+goals_per_transition: 4
+strategy: future   # future | final

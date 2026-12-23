@@ -50,6 +50,7 @@ class PlaygroundFuncEnv(FuncEnv):
         self.action_space = functional.box(ctrl_range[:, 0], ctrl_range[:, 1])
         self.metadata = {"jax": True, "impl": impl}
         self.randomization = None
+        self.goal = getattr(env, "goal", None)
 
     def randomized(
         self, ranges: Mapping[str, Sequence[float]], nominal: bool = False

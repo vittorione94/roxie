@@ -104,6 +104,8 @@ class JaxVectorEnv:
             tuple(getattr(func_env, name, None) or self.observation_parts)
             for name in ("actor_reads", "critic_reads")
         )
+        # One entry per task, which here is one.
+        self.goals = (getattr(func_env, "goal", None),)
         self.metadata = dict(getattr(func_env, "metadata", {}) or {})
 
         self._v_initial = jax.vmap(func_env.initial, in_axes=(0, None))
