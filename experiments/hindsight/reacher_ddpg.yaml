@@ -1,0 +1,50 @@
+# @package _global_
+
+# DDPG with Hindsight Experience Replay on two sparse reachers, a large target and a
+# small one, as one multi-task env; the env comes from `examples/hindsight/reacher.py`.
+#
+#   uv run python roxie/train.py --config-name hindsight/reacher_ddpg
+#   uv run python roxie/train.py --config-name hindsight/reacher_ddpg '~hindsight'
+
+defaults:
+  - /agent: ddpg
+  - /noise: gaussian
+  - /env: multitask
+  - /curriculum: null
+  - /hindsight: her
+  - _self_
+
+env:
+  task_defaults:
+    _target_: examples.hindsight.reacher.build_playground_env
+    impl: batch
+    max_episode_steps: 50   # the paper's episode length
+  tasks:
+    easy: {env_name: GoalReacherEasy}
+    hard: {env_name: GoalReacherHard}
+  parallel_envs: 64
+
+agent:
+  hyperparams:
+    gamma: 0.98
+    memory_warmup: 6_400
+    steps_between_updates: 640
+    learning_steps: 40
+  memory_config:
+    sample_batch_size: 256
+
+runtime:
+  device: cpu
+
+trainer:
+  steps: 500_000
+  epoch_steps: 25_000
+  save_steps: 250_000
+  test_episodes: 50
+  show_progress: true
+  replace_checkpoint: false
+  save_buffer: false
+
+hydra:
+  run:
+    dir: outputs/hindsight/reacher_ddpg/${now:%Y-%m-%d_%H-%M-%S}

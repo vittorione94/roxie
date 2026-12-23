@@ -69,6 +69,19 @@ uv run python roxie/play.py --checkpoint-path outputs/<run>/checkpoints/500000
 
 A replay always runs its physics in C MuJoCo, whatever the run trained on. A run keeps `mujoco_playground`'s task code for its reset, observations and reward, with only the physics calls leaving for C.
 
+## Hindsight replay
+
+[Hindsight Experience Replay](https://arxiv.org/abs/1707.01495) teaches from failed episodes by replaying them as if a goal they did reach had been the one intended. It needs an env that declares its [goals](environments.md#goals) and an off-policy agent; `train.py` refuses anything else at launch.
+
+```bash
+uv run python roxie/train.py --config-name hindsight/reacher_ddpg
+uv run python roxie/train.py --config-name hindsight/reacher_ddpg '~hindsight'   # without it
+```
+
+[`roxie/configs/hindsight/her.yaml`](../roxie/configs/hindsight/her.yaml) has two knobs. `goals_per_transition` is the paper's `k`: of every `k + 1` transitions drawn, `k` get a hindsight goal on average. `strategy` picks it: `future` from what the episode achieved from that step on, `final` from its last step.
+
+The paper stores a copy of each transition per goal. Here the replay keeps one, and [`HindsightGoals`](../roxie/utils/hindsight.py) relabels at draw time. It builds on the multi-task replay: a row is one world's stream and holds one task, so the row gives the goal's columns and reward, and the slots after a step are its future. Task weights and curricula work unchanged, and tasks without a goal are replayed as collected.
+
 ## Resume
 
 ```bash

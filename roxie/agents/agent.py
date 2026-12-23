@@ -271,7 +271,7 @@ class Agent(abc.ABC):
               `terminal` is true termination only, never a time-limit
               truncation.
             next_obs: the observation the step landed on, which the buffer does
-              not store but the running statistics need.
+              not store but the running statistics and hindsight goals need.
             state: the traced train state a fused chunk carries; omit it and the
               agent's own state is used with the jitted, donating add.
             update_stats: `False` writes the transition and leaves `obs_stats`
@@ -280,6 +280,7 @@ class Agent(abc.ABC):
         """
         traced = state is not None
         state = state if traced else self.state
+        transition = self.replay.with_achieved_goal(transition, next_obs)
         add = self.replay.add_in_trace if traced else self.replay.add
         state.buffer_state = add(state.buffer_state, transition)
         if update_stats and self.hp.normalize_observations:
@@ -315,7 +316,8 @@ class Agent(abc.ABC):
         block.
         """
         self.state.buffer_state = self.replay.add_block(
-            self.state.buffer_state, transitions
+            self.state.buffer_state,
+            self.replay.with_achieved_goal(transitions, next_obs),
         )
         if self.hp.normalize_observations:
             width = transitions.observation.shape[-1]

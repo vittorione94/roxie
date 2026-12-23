@@ -39,6 +39,8 @@ INJECTED = {
     "noise_config",
     # A multi-task env's world split, passed only when the env has tasks.
     "env_task_counts",
+    # The top-level `hindsight` group, bound to the env's goals.
+    "hindsight",
 }
 
 CONFIG_FILES = sorted(

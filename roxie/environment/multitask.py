@@ -174,6 +174,7 @@ class MultiTaskEnv:
         task_names: The tasks, in one-hot order.
         task_counts: Each task's number of worlds.
         task_ids: Each world's task.
+        goals: Each task's `GoalSpec`, or None for a task without goals.
         num_envs: The batch width, every task's worlds together.
     """
 
@@ -187,6 +188,8 @@ class MultiTaskEnv:
         self.task_names = self.layout.names
         self.task_counts = self.layout.counts
         self.task_ids = self.layout.task_ids
+        # Padding goes after a task's own columns, so its spec's indices hold.
+        self.goals = tuple(env.goals[0] for env in self.envs)
         self.num_envs = int(sum(self.task_counts))
         self.single_action_space = _shared_action_space(self.envs)
         self.single_observation_space = functional.unbounded_box(

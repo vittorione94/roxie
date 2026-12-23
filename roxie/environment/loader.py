@@ -38,6 +38,7 @@ class PlaygroundFuncEnv(FuncEnv):
         ctrl_range = env.mj_model.actuator_ctrlrange
         self.action_space = functional.box(ctrl_range[:, 0], ctrl_range[:, 1])
         self.metadata = {"jax": True, "impl": impl}
+        self.goal = getattr(env, "goal", None)
 
     def initial(self, rng, params=None):
         return self.env.reset(rng)

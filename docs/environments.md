@@ -120,6 +120,24 @@ The rollout, the agents and the replay see one env:
 
 The weights fix what the worlds *collect*. What the learner *trains on* is the replay's to steer, through a curriculum ([training.md](training.md#several-tasks)).
 
+## Goals
+
+An env whose policy pursues a goal declares it as a [`GoalSpec`](../roxie/environment/functional.py), set as `goal` on the `FuncEnv` or on the playground env it wraps:
+
+```python
+goal = GoalSpec(
+    achieved=(4, 5),   # observation columns: the goal this state satisfies
+    desired=(6, 7),    # observation columns: the goal being pursued
+    reward=lambda achieved, desired: ...,   # the env's own reward, for the state a step lands on
+)
+```
+
+[Hindsight replay](training.md#hindsight-replay) rewrites the `desired` columns and the reward, and nothing else. So no other column may depend on the goal (a finger-to-target vector does), the reward may depend on nothing but the two goals, and reaching the goal must not end the episode. Goals also need to vary between episodes: observation normalization scales the `desired` columns by the spread of the goals the env sets, and clips a hindsight goal far outside it.
+
+In a multi-task env each task declares its own goal, with its own columns, size and reward, or none.
+
+[`examples/hindsight/reacher.py`](../examples/hindsight/reacher.py) turns playground's reacher into such an env.
+
 ## Spaces
 
 Envs declare `gymnasium.spaces.Box` observation and action spaces; drivers expose them as `single_observation_space` / `single_action_space`. `train.py` derives `env_obs_size`, `env_action_size`, `action_low` and `action_high` from them — the four arguments it injects into every agent constructor ([configuration.md](configuration.md)). For a MuJoCo env the action bounds come from `mj_model.actuator_ctrlrange`.
