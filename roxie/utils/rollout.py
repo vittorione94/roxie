@@ -138,6 +138,16 @@ def task_one_hot(environment):
     return np.eye(len(environment.task_names), dtype=np.float32)[task_ids]
 
 
+def teacher_action(teacher, environment, state, key, params):
+    """The teacher's action for every world's current state; None without one."""
+    if teacher is None:
+        return None
+    # Folded in, not split off: a run without a teacher keeps its random draws.
+    return teacher(environment.teacher_observation(
+        state, jax.random.fold_in(key, 1), params,
+    ))
+
+
 def chunk_step(carry, _, *, environment, reset_pool, agent, acting_stats,
                metric_keys):
     """Runs one environment step of the fused chunk: act, advance, buffer, tally.
@@ -154,6 +164,9 @@ def chunk_step(carry, _, *, environment, reset_pool, agent, acting_stats,
 
     rng, act_key, step_key = jax.random.split(rng, 3)
     prev_obs = state.obs
+    label = teacher_action(
+        train_state.teacher, environment, state, act_key, params,
+    )
     action, applied_noise, extras = agent.select_action(
         prev_obs, act_key, evaluate=False,
         actor=train_state.actor, critic=train_state.critic,
@@ -169,6 +182,7 @@ def chunk_step(carry, _, *, environment, reset_pool, agent, acting_stats,
             reward=timestep.reward,
             terminal=timestep.terminated,
             truncation=timestep.truncated,
+            teacher_action=label,
             **(extras or {}),
         ),
         timestep.obs,
@@ -290,8 +304,11 @@ def collect_chunk(train_state, noise_module, rstate, frozen_stats, *,
     jax.jit,
     static_argnames=("environment", "num_envs", "action_size", "iters"),
 )
-def roll_random_actions(rstate, *, environment, num_envs, action_size, iters):
+def roll_random_actions(rstate, teacher=None, *, environment, num_envs,
+                        action_size, iters):
     """Rolls uniform-action warmup steps, as one `(T, B, ...)` block.
+
+    A `teacher` labels them as it labels the student's own steps.
 
     Returns:
         A tuple of `(rstate, transitions, next_obs)`, the last two stacked over
@@ -309,6 +326,9 @@ def roll_random_actions(rstate, *, environment, num_envs, action_size, iters):
         )
         actions = low + (high - low) * u
         prev_obs = state.obs
+        label = teacher_action(
+            teacher, environment, state, act_key, rstate.params,
+        )
         state, timestep = environment.step(
             state, actions, step_key, rstate.reset_pool, rstate.params,
         )
@@ -319,6 +339,7 @@ def roll_random_actions(rstate, *, environment, num_envs, action_size, iters):
                 reward=timestep.reward,
                 terminal=timestep.terminated,
                 truncation=timestep.truncated,  # pruned if unused
+                teacher_action=label,
             ),
             timestep.obs,
         )
@@ -522,7 +543,8 @@ class Rollout:
               flush=True)
         t0 = time.time()
         rstate, transitions, next_obs = roll_random_actions(
-            rstate, environment=self.environment, num_envs=self.num_envs,
+            rstate, agent.state.teacher,
+            environment=self.environment, num_envs=self.num_envs,
             action_size=self.action_size, iters=iters,
         )
         jax.block_until_ready(next_obs)

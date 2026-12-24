@@ -12,8 +12,15 @@ import optax
 from flax import nnx
 from omegaconf import OmegaConf
 
+from roxie.losses.actor_losses import dagger_loss_fn
+from roxie.models.actors import deterministic_action
 from roxie.utils.diagnostics import DIAGNOSTIC_MAX_KEYS
-from roxie.utils.math import normalize_samples
+from roxie.utils.math import (
+    finite_or_zero,
+    normalize_obs,
+    normalize_samples,
+    obs_mean_std,
+)
 from roxie.utils.memory import ReplayManager
 
 
@@ -148,6 +155,53 @@ def reduce_diagnostics(per_step: dict, denom) -> dict:
     }
 
 
+def greedy_action(actor, observation, obs_stats, hp) -> jnp.ndarray:
+    """The policy's deterministic action in [-1, 1], for a raw observation."""
+    if hp.normalize_observations:
+        mean, std = obs_mean_std(obs_stats, hp.obs_norm_eps)
+        observation = normalize_obs(observation, mean, std, hp.obs_norm_clip)
+    # Own NaN scrub: `clip` would pass a NaN straight to the physics.
+    return jnp.clip(
+        finite_or_zero(deterministic_action(actor(observation))), -1.0, 1.0
+    )
+
+
+def imitate_teacher(
+    state, observations, teacher_actions, actor_loss, actor_aux, actor_grads
+):
+    """Blends imitation of the teacher into one actor update.
+
+    The actor then follows `w * L_RL + (1 - w) * L_DAgger`, where `w` is
+    `state.rl_weight`: 0 replaces the agent's own loss. Without a teacher the
+    update is returned as it came.
+
+    Args:
+        state: the `TrainState`, its actor not updated yet.
+        observations: the batch's observations, normalized.
+        teacher_actions: the teacher's action for each, in [-1, 1].
+        actor_loss: the agent's own actor loss.
+        actor_aux: that loss's diagnostics.
+        actor_grads: that loss's gradient.
+
+    Returns:
+        `(actor_loss, actor_aux, actor_grads)`.
+    """
+    if state.teacher is None:
+        return actor_loss, actor_aux, actor_grads
+    imitation_loss, imitation_grads = nnx.value_and_grad(dagger_loss_fn)(
+        state.actor, observations, teacher_actions
+    )
+
+    def blend(rl, imitation):
+        return state.rl_weight * rl + (1.0 - state.rl_weight) * imitation
+
+    return (
+        blend(actor_loss, imitation_loss),
+        {**actor_aux, "imitation_loss": imitation_loss},
+        jax.tree.map(blend, actor_grads, imitation_grads),
+    )
+
+
 def network_rngs(seed: int, offset: int = 0) -> nnx.Rngs:
     """Generates parameter initialization and dropout RNGs derived from a base seed.
 
@@ -163,7 +217,12 @@ def network_rngs(seed: int, offset: int = 0) -> nnx.Rngs:
 
 @struct.dataclass
 class Transition:
-    """A single environment step transition pytree."""
+    """A single environment step transition pytree.
+
+    Attributes:
+        teacher_action: the teacher's action for `observation`, in the actor's
+            [-1, 1] units rather than the env's; None without a teacher.
+    """
     observation: jnp.ndarray
     action: jnp.ndarray
     reward: jnp.ndarray
@@ -172,6 +231,7 @@ class Transition:
     value: Optional[jnp.ndarray] = None
     pre_action: Optional[jnp.ndarray] = None
     truncation: Optional[jnp.ndarray] = None
+    teacher_action: Optional[jnp.ndarray] = None
 
 
 def transition_prototype(
@@ -268,7 +328,8 @@ def repack_samples(samples, gamma: float, n_step: int) -> dict:
 
     Returns:
         A dictionary containing `observations`, `actions`, `rewards`,
-        `next_observations`, and `bootstrap` discount multipliers.
+        `next_observations`, `bootstrap` discount multipliers, and
+        `teacher_actions`, None without a teacher.
     """
     exp = samples.experience
     if hasattr(exp, "first"):
@@ -279,6 +340,7 @@ def repack_samples(samples, gamma: float, n_step: int) -> dict:
             "rewards": exp.first.reward,
             "next_observations": exp.second.observation,
             "bootstrap": gamma * (1.0 - term),
+            "teacher_actions": exp.first.teacher_action,
         }
 
     n = int(n_step)
@@ -305,6 +367,7 @@ def repack_samples(samples, gamma: float, n_step: int) -> dict:
         "rewards": returns,
         "next_observations": boot_obs,
         "bootstrap": bootstrap,
+        "teacher_actions": jax.tree.map(lambda x: x[:, 0], exp.teacher_action),
     }
 
 
