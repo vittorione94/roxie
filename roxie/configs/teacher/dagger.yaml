@@ -4,7 +4,8 @@
 checkpoint: ???
 
 # Weight of the agent's own actor loss by env steps; imitation gets the rest.
-# Constant 0 replaces the loss. PRISM (arXiv:2609.38172) goes from 0.1 to 0.9.
+# Constant 0 replaces that loss; raise `end_value` and `transition_steps` to
+# hand over to it gradually.
 rl_weight:
   _target_: optax.linear_schedule
   init_value: 0.0
