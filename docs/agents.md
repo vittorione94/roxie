@@ -131,7 +131,7 @@ Both structures have standalone walkthroughs under [`examples/flashbax/`](../exa
 
 ### Weighting it by task
 
-On a multi-task env a world keeps its task for the whole run, so each replay row holds one task's stream, and weighting tasks is weighting rows. Every off-policy gradient step draws through `ReplayManager.draw` with the train state's `task_weights`, which start at the collection shares, so an untouched run samples exactly as uniform sampling would. `set_task_weights` moves them; they are a traced array, so the next learning pass picks them up without recompiling. It raises for PPO, whose on-policy queue has nothing to reweight, and on a single-task env, where `task_weights` is `None` and the draw is flashbax's own.
+On a multi-task env a world keeps its task for the whole run, so each replay row holds one task's stream, and weighting tasks is weighting rows. Every off-policy gradient step draws through `ReplayManager.draw` with the train state's `task_weights`, which start at the collection shares, so an untouched run samples exactly as uniform sampling would. `set_task_weights` moves them; they are a traced array, so the next learning pass picks them up without recompiling. It raises for PPO, whose on-policy queue has nothing to reweight, and on a single-task env, where `task_weights` is `None` and, without [hindsight replay](training.md#hindsight-replay), the draw is flashbax's own.
 
 ### Writing into one
 

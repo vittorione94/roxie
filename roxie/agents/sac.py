@@ -207,6 +207,7 @@ class SAC(Agent):
         critic_optimizer_config: dict = None,
         alpha_optimizer_config: dict = None,
         env_task_counts=None,
+        hindsight=None,
     ):
         self.hp = build_hyperparams(type(self).hyperparams_cls, hyperparams)
         self._bind_tasks(env_task_counts)
@@ -217,7 +218,7 @@ class SAC(Agent):
         self.replay = build_replay(
             memory_config, self.hp.n_step,
             transition_prototype(env_obs_size, env_action_size),
-            task_ids=self.task_ids,
+            task_ids=self.task_ids, hindsight=hindsight,
         )
         self.batch_size = memory_config.sample_batch_size
         self.buffer_size = memory_config.max_length

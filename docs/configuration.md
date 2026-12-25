@@ -21,11 +21,13 @@ A few keys under `env:` are *not* builder arguments, because roxie consumes them
 - [`roxie/configs/agent/`](../roxie/configs/agent/) — one file per algorithm (`ddpg`, `td3`, `td4`, `d4pg`, `sac`, `mpo`, `ppo`, plus the play-only baselines in [`roxie/agents/basic.py`](../roxie/agents/basic.py), which `Trainer.run` refuses to train).
 - [`roxie/configs/env/`](../roxie/configs/env/) — one file per env builder (`playground`, and `multitask`, which composes several tasks): a complete `env:` block, pulled into a launchable's `defaults:` as `- /env: playground`. The leading `/` is required from a launchable in a subdirectory of `experiments/`, exactly as for `/agent:`.
 - [`roxie/configs/curriculum/`](../roxie/configs/curriculum/) — task curricula for a multi-task env (`learning_progress`, `weighted`), pulled in as `curriculum=` ([training.md](training.md#several-tasks)).
+- [`roxie/configs/hindsight/`](../roxie/configs/hindsight/) — hindsight replay for a goal-conditioned env (`her`) ([training.md](training.md#hindsight-replay)).
 - [`roxie/configs/noise/`](../roxie/configs/noise/) — exploration noise modules (`ou`, `gaussian`, `adaptive`). Agents that explore from their own policy (SAC, MPO, PPO) take **no** noise group; adding one is a launch-time error.
 - [`roxie/configs/vision/`](../roxie/configs/vision/) — the pixel encoder every network puts in front of its MLP (`cnn`). See [Vision](#vision).
 - [`experiments/<env>/`](../experiments/) — launchable experiments. `--config-name` includes the folder.
 - [`experiments/release/`](../experiments/release/) — the release benchmark, single-task and multi-task, carrying its own groups: `agent/`, `backend/`, `bench/` and `noise/`.
 - [`experiments/vision/`](../experiments/vision/) — training from pixels.
+- [`experiments/hindsight/`](../experiments/hindsight/) — sparse goals with hindsight replay.
 
 ## A launchable
 

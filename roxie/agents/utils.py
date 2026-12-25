@@ -172,6 +172,7 @@ class Transition:
     value: Optional[jnp.ndarray] = None
     pre_action: Optional[jnp.ndarray] = None
     truncation: Optional[jnp.ndarray] = None
+    achieved_goal: Optional[jnp.ndarray] = None
 
 
 def transition_prototype(
@@ -208,7 +209,8 @@ def transition_prototype(
     )
 
 
-def build_replay(memory_config, n_step: int, prototype, task_ids=None):
+def build_replay(memory_config, n_step: int, prototype, task_ids=None,
+                 hindsight=None):
     """Builds an off-policy replay sized by the TD step horizon.
 
     A flat buffer at `n_step` 1, a trajectory buffer above it, since n-step
@@ -220,10 +222,15 @@ def build_replay(memory_config, n_step: int, prototype, task_ids=None):
         prototype: the transition the buffer allocates.
         task_ids: each world's task in a multi-task env, so the replay can
           weight its draws by task; None for a single-task env.
+        hindsight: the `HindsightGoals` its draws are relabelled by, or None.
 
     Returns:
         The `ReplayManager` over the buffer.
     """
+    if hindsight is not None:
+        prototype = prototype.replace(
+            achieved_goal=jnp.zeros(hindsight.goal_size, dtype=jnp.float32)
+        )
     if n_step <= 1:
         buffer, sequence_length = hydra.utils.instantiate(memory_config), 2
     else:
@@ -242,7 +249,7 @@ def build_replay(memory_config, n_step: int, prototype, task_ids=None):
     return ReplayManager(
         buffer, prototype, time_axis=n_step > 1, task_ids=task_ids,
         sample_batch_size=int(memory_config.sample_batch_size),
-        sample_sequence_length=sequence_length,
+        sample_sequence_length=sequence_length, hindsight=hindsight,
     )
 
 

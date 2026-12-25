@@ -23,7 +23,7 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 from hydra.core.hydra_config import HydraConfig
-from hydra.utils import instantiate
+from hydra.utils import get_class, instantiate
 from omegaconf import DictConfig, OmegaConf
 
 from roxie.agents.hyperparams import OffPolicyHyperparams
@@ -144,6 +144,12 @@ def main(cfg: DictConfig):
     task_counts = getattr(env, "task_counts", None)
     if task_counts is not None:
         agent_kwargs["env_task_counts"] = tuple(task_counts)
+
+    if cfg.get("hindsight", None):
+        hyperparams_cls = get_class(cfg.agent._target_).hyperparams_cls
+        if not issubclass(hyperparams_cls or object, OffPolicyHyperparams):
+            raise ValueError("hindsight relabels a replay: use an off-policy agent.")
+        agent_kwargs["hindsight"] = instantiate(cfg.hindsight, _partial_=True)(env)
 
     agent = build_agent(cfg.agent, **agent_kwargs)
 
