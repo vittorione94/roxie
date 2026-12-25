@@ -13,6 +13,7 @@ from roxie.agents.hyperparams import MPOHyperparams, build_hyperparams
 from roxie.agents.utils import (
     build_replay,
     fused_grad_steps,
+    imitate_teacher,
     make_optimizer,
     reduce_diagnostics,
     sample_replay,
@@ -106,6 +107,10 @@ def _mpo_grad_step(
         hp.epsilon_stddev,
         action_low,
         action_high,
+    )
+    actor_loss, actor_aux, actor_grads = imitate_teacher(
+        state, re_packed_samples["observations"],
+        re_packed_samples["teacher_actions"], actor_loss, actor_aux, actor_grads,
     )
     state.actor_optimizer.update(state.actor, actor_grads)
     dual_optimizer.update(dual_params, dual_grads)

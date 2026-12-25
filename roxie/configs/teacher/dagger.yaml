@@ -1,0 +1,13 @@
+# Imitate another run's policy; works with every learning agent (docs/training.md#from-a-teacher).
+
+# The teacher's run directory, its `checkpoints/`, or one step of them.
+checkpoint: ???
+
+# Weight of the agent's own actor loss by env steps; imitation gets the rest.
+# Constant 0 replaces that loss; raise `end_value` and `transition_steps` to
+# hand over to it gradually.
+rl_weight:
+  _target_: optax.linear_schedule
+  init_value: 0.0
+  end_value: 0.0
+  transition_steps: 1

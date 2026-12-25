@@ -69,6 +69,34 @@ uv run python roxie/play.py --checkpoint-path outputs/<run>/checkpoints/500000
 
 A replay always runs its physics in C MuJoCo, whatever the run trained on. A run keeps `mujoco_playground`'s task code for its reset, observations and reward, with only the physics calls leaving for C.
 
+## From a teacher
+
+Any learning agent can be the student of a finished run, whatever agent trained that one:
+
+```bash
+uv run python roxie/train.py --config-name <launchable> +teacher=dagger teacher.checkpoint=outputs/<teacher run>
+```
+
+This is DAgger: the student's own policy acts, the frozen teacher labels every state it visits, and the student's actor minimizes `w * L_RL + (1 - w) * L_DAgger`, where `L_DAgger` is the mean squared error to the teacher's action in the actor's `[-1, 1]` units. The critic trains as it always does. A launchable in a subdirectory lists `- /teacher: dagger` in its `defaults:` instead of taking `+teacher=dagger`.
+
+`teacher.rl_weight` is `w` as a schedule over env steps. The default, a constant 0, replaces the agent's actor loss, so the student only imitates. Raising it lets the student learn from the reward too, which it needs to do better than its teacher, or when it cannot see enough to copy it. A common choice is to imitate first and hand over to the reward gradually, as [PRISM](https://arxiv.org/abs/2609.38172) does:
+
+```yaml
+teacher:
+  rl_weight:
+    init_value: 0.1
+    end_value: 0.9
+    transition_steps: 50_000_000  # env steps, summed over all envs
+```
+
+Equal `init_value` and `end_value` give a fixed mix.
+
+- **What each side sees.** The student gets the env's `observation` and the teacher its `teacher_observation` ([environments.md](environments.md#writing-a-funcenv)). The teacher's action bounds must be the env's. A mismatch in either is refused.
+- **`train/<agent>/imitation_loss`** is the distance left to the teacher. `train/loss/actor` is the blend.
+- **PPO's gradient grows as its policy's std shrinks**, and the imitation gradient does not, so with a small `init_std` even a low `w` can drown imitation out. If `imitation_loss` stops falling, raise `init_std` or lower `w`.
+- **Set `agent.hyperparams.target_kl: null` on PPO**, or its early stop reads imitation as a policy moving too fast. Imitation does not train the std, so choose `init_std` and `entropy_coef` for how much the student should explore.
+- **A student's checkpoint does not hold its teacher.** Playing it needs only the checkpoint; resuming it needs the teacher's run too.
+
 ## Resume
 
 ```bash
