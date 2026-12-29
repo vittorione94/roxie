@@ -41,11 +41,44 @@ The driver only carries the value: it takes one from `init_params`, passes it to
 
 **`teacher_observation` is what a teacher sees**, for a run that [learns from one](training.md#from-a-teacher). It must return the `observation` of the env the teacher trained in, so a student env is usually the teacher's env with the old `observation` renamed and a narrower one in its place. It takes the same arguments and defaults to `observation`. Actions must mean the same in both envs.
 
+**The actor and the critic can read different parts of the observation.** Name the parts of the flat vector, in order, and say who reads which:
+
+```python
+observation_parts = {"noisy": 29, "clean": 29, "physics": 4}   # widths, adding up to observation_space
+actor_reads = ("noisy",)
+critic_reads = ("clean", "physics")
+```
+
+An env that sets none of these has one part, `state`, which both read. The vector stays whole in the replay and the normalizer, and each network takes its own columns out of it, so a part both read is stored once. `env.actor_reads` and `env.critic_reads` override the env's choice for a run, e.g. `'+env.critic_reads=[noisy]'` to see what the clean readings are worth to the critic.
+
 **Per-step metrics ride in `transition_info` under `"metrics"`.** The trainer means them over an epoch and logs them as `train/<key>`.
 
 ### Adapting a monolithic-step env
 
-Playground tasks compute physics, observation, reward and termination in a single `step` call, so the accessors cannot recompute them independently without paying for the physics twice. [`PlaygroundFuncEnv`](../roxie/environment/loader.py) splits `FuncEnv`'s methods into the two that *make physics happen* (`initial`, `transition`), which call the wrapped env's `reset` and `step`, and the accessors that *answer questions about a state* by reading the field off an `mjx_env.State`.
+Playground tasks compute physics, observation, reward and termination in a single `step` call, so the accessors cannot recompute them independently without paying for the physics twice. [`PlaygroundFuncEnv`](../roxie/environment/loader.py) splits `FuncEnv`'s methods into the two that *make physics happen* (`initial`, `transition`), which call the wrapped env's `reset` and `step`, and the accessors that *answer questions about a state* by reading the field off an `mjx_env.State`. The robot tasks return a dict, whose entries become the observation's [parts](#writing-a-funcenv): the actor reads `state`, and the critic `privileged_state` alone, as in playground's own configs, since it repeats `state`.
+
+### Physics that changes between episodes
+
+Any Playground task can draw new physics for every training episode, on every backend:
+
+```bash
+uv run python roxie/train.py --config-name release/bench_sac 'env.randomize={mass: [0.8, 1.2], friction: [0.7, 1.3], strength: [0.8, 1.2]}'
+```
+
+| `env.randomize` | A factor of | Drawn |
+|---|---|---|
+| `mass` | a body's mass and inertia | one per body |
+| `friction` | the friction of every contact | one per world |
+| `strength` | the force of every actuator, and its limits | one per world |
+
+Factors are uniform in the range given, and whatever is left out stays as the task has it. They are data in the env state ([`PhysicsRandomization`](../roxie/environment/randomization.py)), so nothing recompiles.
+
+- **Only the critic sees them**, as a [part](#writing-a-funcenv) called `physics`, so the policy has to do well with all of them. `+env.critic_reads=[state]` takes them from the critic too.
+- **Evaluation and playback keep the task's own physics**, from the same starts as a run without `randomize`, so scores compare.
+- **An epoch reuses its draws.** New episodes come from the auto-reset pool, which holds one start per training world, physics included, and is rebuilt every epoch.
+- **MJX and Warp keep the constants MuJoCo derives from mass** (`body_invweight0` and the like) at the nominal model's, as Playground's own randomizers do. `impl: batch` recomputes them.
+
+Playground's own randomizers are not used: they exist for some robots only, and give each world one draw for the whole run.
 
 ## Bringing an already-batched env
 
@@ -82,7 +115,7 @@ def build_my_env(
 
 The three injected arguments are supplied by [`loader.build_env`](../roxie/environment/loader.py), not by the yaml, and override any same-named key in it. `num_envs`/`test_episodes` are trainer quantities — the same env definition is driven at `env.parallel_envs` worlds for training and at `trainer.test_episodes` for evaluation, and injecting them stops the eval pool from drifting out of step with the eval loop. `mode` lets a builder apply playback-specific tweaks.
 
-Everything else under `env:` is a keyword argument, so a stale key fails at launch. The exceptions are `loader.TRAINER_ENV_KEYS` — `parallel_envs`, `test_episodes`, `viewer`, `player`, and the `obs_size`/`action_size`/`obs_action_size`/`pixel_shape` that `publish_env_shapes` writes back into the block for the agent yaml to interpolate — which roxie consumes itself and strips before instantiating. Which hardware the physics runs on is `runtime.device`, applied long before a builder exists ([backends.md](backends.md#where-the-run-runs)). [`tests/test_env_configs.py`](../tests/test_env_configs.py) pins a config against its builder's signature in both directions.
+Everything else under `env:` is a keyword argument, so a stale key fails at launch. The exceptions are `loader.TRAINER_ENV_KEYS` — `parallel_envs`, `test_episodes`, `viewer`, `player`, `actor_reads` and `critic_reads`, and the `actor_columns`/`critic_columns`/`obs_size`/`critic_obs_size`/`action_size`/`obs_action_size`/`pixel_shape` that `publish_env_shapes` writes back into the block for the agent yaml to interpolate — which roxie consumes itself and strips before instantiating. Which hardware the physics runs on is `runtime.device`, applied long before a builder exists ([backends.md](backends.md#where-the-run-runs)). [`tests/test_env_configs.py`](../tests/test_env_configs.py) pins a config against its builder's signature in both directions.
 
 The shipped builder is `build_playground_env` in [`roxie/environment/loader.py`](../roxie/environment/loader.py), with a config-group file in [`roxie/configs/env/`](../roxie/configs/env/) — a complete `env:` block an experiment pulls in and overrides:
 
@@ -116,7 +149,7 @@ env:
 The rollout, the agents and the replay see one env:
 
 - **Worlds.** Each task gets a fixed, contiguous block of worlds, in one-hot order, sized by `weights` at launch. A world never changes task: its physics belongs to its task's env, and moving it would mean recompiling.
-- **Observations.** Each task's own, zero-padded to the widest task, then the task's one-hot. The padding is the observation mask: the agent keeps its statistics per task, so a column a task does not fill only ever accumulates zeros and normalizes to exactly zero ([agents.md](agents.md#observation-normalization)).
+- **Observations.** Each task's own, every [part](#writing-a-funcenv) zero-padded to the widest task's, then the task's one-hot, a part called `task` that both networks read. The padding is the observation mask: the agent keeps its statistics per task, so a column a task does not fill only ever accumulates zeros and normalizes to exactly zero ([agents.md](agents.md#observation-normalization)).
 - **Rewards and done flags.** Each task's own, untouched.
 - **Eval.** Every task gets `trainer.test_episodes` worlds of its own, whatever the weights.
 

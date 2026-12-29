@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 from hydra.utils import get_class, get_method
 from omegaconf import OmegaConf
@@ -23,8 +24,10 @@ from roxie.environment.loader import (
     publish_env_shapes,
     task_blocks,
 )
+from roxie.environment.multitask import spread_columns
 from roxie.utils import hydra_searchpath
 from roxie.utils.checkpoint import read_checkpoint
+from roxie.utils.math import column_ranges
 
 
 @dataclasses.dataclass(frozen=True)
@@ -36,9 +39,9 @@ class Playback:
         func_env: the unbatched functional environment.
         agent: the restored agent, ready for `select_action(..., evaluate=True)`.
         obs_size: width of the observation the agent was trained on.
-        observe: maps one world's observation to what the policy was trained
-            on; the identity for a single-task run, and for one task of a
-            multi-task run, padding to the trained width plus its one-hot.
+        observe: maps one world's state to the flat observation the policy was
+            trained on, for one task of a multi-task run padded to the trained
+            width with its one-hot.
     """
 
     cfg: Any
@@ -102,38 +105,30 @@ def select_task(cfg: Any, task_id: str | None) -> tuple[Any, int | None]:
 
 
 @functools.lru_cache(maxsize=1)
-def _task_layout(checkpoint_path: str) -> tuple[int, int, tuple[int, ...]]:
-    """`(num_tasks, padded_width, task_widths)` a multi-task policy trained on.
-
-    The layout is read off the checkpoint rather than the config: the trainer
-    records each task's own width beside its progress, and the padding is to
-    the widest.
-    """
-    loaded = read_checkpoint(Path(checkpoint_path).resolve(), only=("metadata",))
-    widths = tuple(int(width) for width in loaded["metadata"]["task_obs_widths"])
-    return len(widths), max(widths), widths
+def _saved(checkpoint_path: str) -> dict[str, Any]:
+    """The checkpoint's hyperparameters and metadata, without its weights."""
+    return read_checkpoint(
+        Path(checkpoint_path).resolve(), only=("hyperparams", "metadata"),
+    )
 
 
 def _task_input(checkpoint_path: str, task: int, width: int):
-    """`(observe, obs_size)` feeding one task's world to a multi-task policy."""
-    num_tasks, padded, widths = _task_layout(checkpoint_path)
-    trained = widths[task]
+    """`(widen, obs_size)`, making one task's observation a multi-task policy's."""
+    metadata = _saved(checkpoint_path)["metadata"]
+    columns = tuple(map(column_ranges, metadata["task_columns"]))
+    padded = max(stop for ranges in columns for _, stop in ranges)
+    trained = sum(stop - start for start, stop in columns[task])
     if width != trained:
         raise ValueError(
             f"the replay env gives this task {width} observation columns, but "
             f"it trained on {trained}."
         )
-    pad = np.zeros(padded - width, dtype=np.float32)
-    hot = np.eye(num_tasks, dtype=np.float32)[task]
+    hot = np.eye(len(columns), dtype=np.float32)[task]
 
-    def observe(obs):
-        return np.concatenate([np.asarray(obs, dtype=np.float32), pad, hot])
+    def widen(obs):
+        return jnp.concatenate([spread_columns(obs, columns[task], padded), hot])
 
-    return observe, padded + num_tasks
-
-
-def _single_task(obs):
-    return obs
+    return widen, padded + len(columns)
 
 
 def resolve_single_world(cfg: Any) -> Any:
@@ -171,13 +166,22 @@ def _load_world(
     func_env = env.func_env
     obs_size = space_size(func_env.observation_space)
     action_size = space_size(func_env.action_space)
-    observe = _single_task
+    widen = None
     if task is not None:
-        observe, obs_size = _task_input(checkpoint_path, task, obs_size)
-    publish_env_shapes(
-        cfg.env, obs_size, action_size,
-        pixel_shape=getattr(func_env, "pixel_shape", None),
-    )
+        widen, obs_size = _task_input(checkpoint_path, task, obs_size)
+
+    @jax.jit
+    def observe(state):
+        obs = func_env.observation(state, jax.random.PRNGKey(0))
+        return obs if widen is None else widen(obs)
+
+    saved = _saved(checkpoint_path)["hyperparams"]
+    # A baseline has no networks to size.
+    if "actor_columns" in saved:
+        publish_env_shapes(
+            cfg.env, saved["actor_columns"], saved["critic_columns"], action_size,
+            pixel_shape=getattr(func_env, "pixel_shape", None),
+        )
 
     return {
         "cfg": cfg,
@@ -284,16 +288,8 @@ def make_stepper(cfg: Any, func_env: Any, *, verbose: bool = True):
 
     key = jax.random.PRNGKey(0)
 
-    # The env state keeps a dict observation's groups apart; `obs` is swapped
-    # for the flat vector the policy was trained on.
-    @jax.jit
-    def reset(reset_key):
-        state = func_env.initial(reset_key)
-        return state.replace(obs=func_env.observation(state, key))
-
     @jax.jit
     def step(state, action):
-        state = func_env.transition(state, action, key)
-        return state.replace(obs=func_env.observation(state, key))
+        return func_env.transition(state, action, key)
 
-    return reset, step
+    return jax.jit(func_env.initial), step

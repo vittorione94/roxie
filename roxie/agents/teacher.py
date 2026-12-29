@@ -82,7 +82,10 @@ def load_teacher(path, action_low, action_high, pixel_shape=None) -> Teacher:
     obs_size = obs_stats.sum.shape[-1] + len(saved.get("task_counts") or ())
 
     cfg = load_config(str(checkpoint))
-    publish_env_shapes(cfg.env, obs_size, len(action_low), pixel_shape)
+    publish_env_shapes(
+        cfg.env, saved["actor_columns"], saved["critic_columns"],
+        len(action_low), pixel_shape,
+    )
     fields = {f.name for f in dataclasses.fields(AgentHyperparams)}
     teacher = Teacher(
         instantiate(plain(cfg.agent.actor_config)),

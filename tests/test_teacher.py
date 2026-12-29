@@ -70,6 +70,11 @@ def teacher_run(tmp_path_factory):
         sum=jnp.full((1, PRIVILEGED), 1.0, jnp.float32),
         sumsq=jnp.full((1, PRIVILEGED), 12.0, jnp.float32),
     )
+    _save_run(run, agent)
+    return run, agent
+
+
+def _save_run(run, agent):
     # As a run saves it: its sizes interpolated, not written out.
     config = OmegaConf.load(harness.CONFIGS / "agent" / "ppo.yaml")
     config.actor_config.features = [16, 16]
@@ -77,7 +82,6 @@ def teacher_run(tmp_path_factory):
     OmegaConf.save({"env": {}, "agent": config}, run / ".hydra" / "config.yaml")
     with ocp.CheckpointManager(run / "checkpoints") as manager:
         manager.save(7, args=ocp.args.StandardSave(agent.checkpoint_payload()))
-    return run, agent
 
 
 def _student(name, teacher_run, schedule, **hyperparams):
@@ -108,6 +112,17 @@ def test_a_restored_teacher_acts_as_its_run_evaluated(teacher_run):
         load_teacher(run, LOW, HIGH)(obs),
         agent.eval_action(obs, agent.state.actor, agent.state.obs_stats),
         rtol=1e-6,
+    )
+
+
+def test_a_teacher_may_have_read_other_columns_than_its_critic(tmp_path):
+    agent = harness.build("ppo", obs_size=PRIVILEGED, actor_columns=[[2, OBS]])
+    _save_run(tmp_path, agent)
+    obs = jax.random.normal(jax.random.PRNGKey(1), (4, PRIVILEGED), jnp.float32)
+    np.testing.assert_allclose(
+        load_teacher(tmp_path, LOW, HIGH)(obs),
+        agent.eval_action(obs, agent.state.actor, agent.state.obs_stats),
+        atol=1e-6,
     )
 
 

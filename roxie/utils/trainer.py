@@ -10,6 +10,7 @@ from flax import nnx
 from roxie.agents.hyperparams import OffPolicyHyperparams
 from roxie.utils import logger
 from roxie.utils.checkpoint import CHECKPOINTS_DIRNAME
+from roxie.utils.math import column_ranges
 from roxie.utils.playback import load_config
 from roxie.utils.rollout import ChunkSums, RolloutState, build_rollout
 
@@ -19,20 +20,20 @@ def check_resumed_tasks(checkpoint, environment, metadata) -> None:
 
     Equal-width tasks in another order pass every shape check, and would each
     get another task's one-hot and statistics row. The order a run trained in
-    is its saved config's, and the widths are what `Trainer` records.
+    is its saved config's, and the columns are what `Trainer` records.
 
     Raises:
-        ValueError: if the tasks or their observation widths differ.
+        ValueError: if the tasks or their observation columns differ.
     """
     layout = getattr(environment, "layout", None)
     if layout is None:
         return
     trained = tuple(load_config(str(checkpoint)).env.tasks)
-    widths = tuple(int(w) for w in metadata.get("task_obs_widths") or ())
-    if (trained, widths) != (layout.names, layout.widths):
+    columns = tuple(map(column_ranges, metadata.get("task_columns") or ()))
+    if (trained, columns) != (layout.names, layout.columns):
         raise ValueError(
-            f"{checkpoint} trained tasks {trained} with observation widths "
-            f"{widths}, but this env has {layout.names} with {layout.widths}."
+            f"{checkpoint} trained tasks {trained} on observation columns "
+            f"{columns}, but this env has {layout.names} on {layout.columns}."
         )
 
 
@@ -120,7 +121,9 @@ class Trainer:
         }
         if layout is not None:
             # How many padded observation columns each task really fills.
-            metadata["task_obs_widths"] = [int(w) for w in layout.widths]
+            metadata["task_columns"] = [
+                [list(c) for c in columns] for columns in layout.columns
+            ]
         payload = agent.checkpoint_payload(
             include_buffer=self.save_buffer, extra_metadata=metadata,
         )

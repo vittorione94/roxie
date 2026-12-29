@@ -9,6 +9,7 @@ env:
   impl: batch
   naconmax: null
   njmax: null
+  randomize: null
   # mujoco.batch's own thread pool, independent of the learner's XLA pool.
   num_threads: 12
 

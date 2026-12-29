@@ -40,7 +40,7 @@ def roll_episode(agent, reset, step, key, max_steps, observe):
 
     for _ in range(max_steps):
         action, _noise, _extras = agent.select_action(
-            jnp.expand_dims(observe(state.obs), axis=0), key, evaluate=True,
+            jnp.expand_dims(observe(state), axis=0), key, evaluate=True,
         )
         state = step(state, action[0])
         qpos.append(np.array(state.data.qpos))

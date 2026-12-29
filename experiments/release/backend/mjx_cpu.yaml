@@ -9,6 +9,7 @@ env:
   impl: jax
   naconmax: null
   njmax: null
+  randomize: null
 
 runtime:
   device: cpu

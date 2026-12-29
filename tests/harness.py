@@ -22,6 +22,7 @@ from omegaconf import OmegaConf
 
 import roxie.agents  # noqa: F401  (avoid circular import)
 from roxie.agents.utils import Transition, build_agent
+from roxie.environment.loader import publish_env_shapes
 from roxie.environment.vector import Timestep
 
 REPO = Path(__file__).resolve().parent.parent
@@ -39,20 +40,22 @@ OBS, ACT, ENVS = 8, 3, 8
 WARMUP_ITERS = 8
 
 
-def agent_config(name: str, *, vision=None, obs_size: int = OBS, **hyperparams):
+def agent_config(
+    name: str, *, vision=None, obs_size: int = OBS, actor_columns=None,
+    critic_columns=None, **hyperparams,
+):
     """The shipped config for `name`, shrunk to what a CPU test can drive.
 
     `vision` is the top-level block a launchable's `/vision` group selection
     composes in; the network blocks read it through `oc.select`.
     """
-    # Stand-ins for what `loader.publish_env_shapes` writes back.
+    env = OmegaConf.create({"parallel_envs": ENVS})
+    everything = [[0, obs_size]]
+    publish_env_shapes(
+        env, actor_columns or everything, critic_columns or everything, ACT,
+    )
     root = {
-        "env": {
-            "parallel_envs": ENVS,
-            "obs_size": obs_size,
-            "action_size": ACT,
-            "obs_action_size": obs_size + ACT,
-        },
+        "env": env,
         "agent": OmegaConf.load(CONFIGS / "agent" / f"{name}.yaml"),
     }
     if vision is not None:
@@ -90,9 +93,15 @@ def agent_config(name: str, *, vision=None, obs_size: int = OBS, **hyperparams):
     return cfg
 
 
-def build(name: str, *, vision=None, obs_size: int = OBS, **hyperparams):
+def build(
+    name: str, *, vision=None, obs_size: int = OBS, actor_columns=None,
+    critic_columns=None, **hyperparams,
+):
     """Construct the agent `name` the way `train.py` does."""
-    cfg = agent_config(name, vision=vision, obs_size=obs_size, **hyperparams)
+    cfg = agent_config(
+        name, vision=vision, obs_size=obs_size, actor_columns=actor_columns,
+        critic_columns=critic_columns, **hyperparams,
+    )
     kwargs = dict(
         env_obs_size=obs_size,
         env_action_size=ACT,

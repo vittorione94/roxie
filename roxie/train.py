@@ -33,6 +33,7 @@ from roxie.environment.functional import space_size
 from roxie.environment.loader import (
     build_env,
     log_loaded_backend,
+    network_columns,
     publish_env_shapes,
     requested_impl,
     resolve_placement,
@@ -105,7 +106,7 @@ def main(cfg: DictConfig):
 
     obs_space, act_space = env.single_observation_space, env.single_action_space
     publish_env_shapes(
-        cfg.env, space_size(obs_space), space_size(act_space),
+        cfg.env, *network_columns(env, cfg.env), space_size(act_space),
         pixel_shape=getattr(env, "pixel_shape", None),
     )
 

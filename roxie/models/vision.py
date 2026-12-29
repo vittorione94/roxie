@@ -114,16 +114,18 @@ class PixelEncoder(nnx.Module):
 
 
 def vision_encoder(
-    vision: Optional[Mapping], in_features: int, *, rngs: nnx.Rngs
+    vision: Optional[Mapping], in_features: int, columns=None, *, rngs: nnx.Rngs
 ) -> tuple[Optional[PixelEncoder], int]:
     """Builds a network's encoder from its `vision` block.
 
     Returns:
         `(encoder, mlp_in_features)` — `(None, in_features)` when `vision` is
-        `None`, so a network without one consumes no rngs and inits exactly as
-        it did before vision existed.
+        `None` or `columns` leave the image out, so a network without one
+        consumes no rngs and inits exactly as it did before vision existed.
     """
-    if vision is None:
+    # The image leads the observation, so columns that start later leave it out.
+    sees_image = columns is None or columns[0][0] == 0
+    if vision is None or not sees_image:
         return None, in_features
     encoder = PixelEncoder(**vision, rngs=rngs)
     return encoder, encoder.out_features(in_features)

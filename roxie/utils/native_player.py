@@ -225,8 +225,10 @@ class CPhysicsPlayer:
         env = func_env.env
         _route_mjx_to_c()
         _C_PHYSICS[id(env.mjx_model)] = _CPhysics(env.mj_model, env.mjx_model)
-        self.reset = jax.jit(env.reset)
-        self.step = jax.jit(env.step)
+        self.reset = jax.jit(lambda key: func_env.initial(key))
+        self.step = jax.jit(
+            lambda state, action: func_env.transition(state, action, None)
+        )
 
 
 def make_native_player(func_env: Any) -> CPhysicsPlayer | None:

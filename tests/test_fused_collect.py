@@ -23,7 +23,11 @@ from flax import nnx
 from roxie.agents.utils import Transition, build_agent
 from roxie.environment.functional import space_size
 from roxie.agents.hyperparams import OffPolicyHyperparams
-from roxie.environment.loader import build_env, publish_env_shapes
+from roxie.environment.loader import (
+    build_env,
+    network_columns,
+    publish_env_shapes,
+)
 from roxie.utils.rollout import ChunkSums, build_rollout
 
 CHUNK = 4
@@ -83,7 +87,7 @@ def _build(agent_name, backend, extra=()):
     act_space = env.single_action_space
     # As `train.py` does: network blocks interpolate `${env.obs_size}` & co.
     publish_env_shapes(
-        cfg.env, space_size(env.single_observation_space), space_size(act_space),
+        cfg.env, *network_columns(env, cfg.env), space_size(act_space),
     )
     kwargs = dict(
         env_obs_size=space_size(env.single_observation_space),

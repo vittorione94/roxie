@@ -1,5 +1,6 @@
 """Environment loading, MuJoCo adapters, and vector environment builders."""
 
+import copy
 import functools
 import math
 from collections.abc import Mapping
@@ -13,6 +14,7 @@ from mujoco_playground import registry
 
 from roxie.environment import functional
 from roxie.environment.functional import FuncEnv
+from roxie.environment.randomization import PhysicsRandomization
 from roxie.environment.vector import BatchVectorEnv, JaxVectorEnv
 
 
@@ -31,27 +33,83 @@ class PlaygroundFuncEnv(FuncEnv):
         )
         if isinstance(obs_size, Mapping):
             self._obs_keys, self.pixel_shape = _obs_layout(obs_size)
-            obs_size = sum(math.prod(obs_size[k]) for k in self._obs_keys)
+            self.observation_parts = {
+                key: math.prod(obs_size[key]) for key in self._obs_keys
+            }
+            if "privileged_state" in self._obs_keys:
+                self.actor_reads = tuple(
+                    key for key in self._obs_keys if key != "privileged_state"
+                )
+                # Alone, as upstream trains it: it repeats `state`.
+                self.critic_reads = ("privileged_state",)
+            obs_size = sum(self.observation_parts.values())
         else:
             self._obs_keys = None
         self.observation_space = functional.unbounded_box(obs_size)
         ctrl_range = env.mj_model.actuator_ctrlrange
         self.action_space = functional.box(ctrl_range[:, 0], ctrl_range[:, 1])
         self.metadata = {"jax": True, "impl": impl}
+        self.randomization = None
+
+    def randomized(self, ranges, nominal: bool = False) -> "PlaygroundFuncEnv":
+        """This env with physics drawn per episode, which only the critic sees.
+
+        Args:
+            ranges: what `PhysicsRandomization` takes.
+            nominal: keep the task's own physics, but the same observation.
+        """
+        env = copy.copy(self)
+        env.randomization = PhysicsRandomization(ranges, self.mj_model, nominal)
+        width = functional.space_size(self.observation_space)
+        parts = self.observation_parts or {"state": width}
+        env.actor_reads = tuple(self.actor_reads or parts)
+        env.critic_reads = (*(self.critic_reads or parts), "physics")
+        env.observation_parts = {**parts, "physics": env.randomization.size}
+        env.observation_space = functional.unbounded_box(
+            width + env.randomization.size
+        )
+        return env
+
+    def _with_physics(self, factors, run):
+        """The state `run` returns on the scaled model, carrying the factors."""
+        # Playback finds a model's C physics by its identity, so keep it if we can.
+        if self.randomization.nominal:
+            state = run()
+        else:
+            # Swapped in while tracing, as playground's own randomization does.
+            model = self.env._mjx_model
+            self.env._mjx_model = model.replace(
+                **self.randomization.scaled_fields(model, factors)
+            )
+            try:
+                state = run()
+            finally:
+                self.env._mjx_model = model
+        return state.replace(info={**state.info, "physics": factors})
 
     def initial(self, rng, params=None):
-        return self.env.reset(rng)
+        if self.randomization is None:
+            return self.env.reset(rng)
+        # Folded in, not split off: evaluation starts where a plain run's does.
+        factors = self.randomization.draw(jax.random.fold_in(rng, 1))
+        return self._with_physics(factors, lambda: self.env.reset(rng))
 
     def transition(self, state, action, rng, params=None):
-        return self.env.step(state, action)
+        if self.randomization is None:
+            return self.env.step(state, action)
+        return self._with_physics(
+            state.info["physics"], lambda: self.env.step(state, action)
+        )
 
     def observation(self, state, rng, params=None):
-        if self._obs_keys is None:
-            return state.obs
-        return jnp.concatenate([
-            state.obs[key].reshape(-1).astype(jnp.float32)
-            for key in self._obs_keys
-        ])
+        obs = state.obs
+        if self._obs_keys is not None:
+            obs = jnp.concatenate([
+                obs[key].reshape(-1).astype(jnp.float32) for key in self._obs_keys
+            ])
+        if self.randomization is not None:
+            obs = jnp.concatenate([obs, state.info["physics"]])
+        return obs
 
     def reward(self, state, action, next_state, rng, params=None):
         return next_state.reward
@@ -85,11 +143,11 @@ def _obs_layout(sizes: Mapping) -> tuple[tuple[str, ...], tuple[int, ...] | None
 
     Returns:
         `(keys, pixel_shape)` — every group in concatenation order, and the
-        shape of the `pixels/` group.
+        shape of the `pixels/` group, None without one.
 
     Raises:
-        ValueError: on more than one camera, on none, or on any group besides
-          `state`.
+        ValueError: on more than one camera, on nothing for the actor to see,
+          or on a group it cannot tell who should see.
     """
     pixels = sorted(key for key in sizes if key.startswith("pixels/"))
     if len(pixels) > 1:
@@ -98,13 +156,12 @@ def _obs_layout(sizes: Mapping) -> tuple[tuple[str, ...], tuple[int, ...] | None
             f"encoder reads exactly one"
         )
     rest = sorted(key for key in sizes if not key.startswith("pixels/"))
-    # Flattening hands every group to the actor, so `privileged_state` is out.
-    if not pixels or set(rest) - {"state"}:
+    if set(rest) - {"state", "privileged_state"} or not (pixels or "state" in rest):
         raise ValueError(
-            f"a dict observation is flattened for the policy only as one "
-            f"`pixels/` camera and an optional `state`; got {sorted(sizes)}"
+            f"a dict observation may hold one `pixels/` camera, a `state` and "
+            f"the critic's `privileged_state`; got {sorted(sizes)}"
         )
-    pixel_shape = tuple(int(d) for d in sizes[pixels[0]])
+    pixel_shape = tuple(int(d) for d in sizes[pixels[0]]) if pixels else None
     return tuple(pixels + rest), pixel_shape
 
 
@@ -265,24 +322,71 @@ TRAINER_ENV_KEYS = frozenset({
     "test_episodes",
     "viewer",
     "player",
+    "actor_reads",
+    "critic_reads",
+    "actor_columns",
+    "critic_columns",
     "obs_size",
+    "critic_obs_size",
     "action_size",
     "obs_action_size",
     "pixel_shape",
 })
 
 
+def _part_columns(parts: Mapping[str, int], reads) -> list[list[int]]:
+    """The `[start, stop)` ranges the parts named in `reads` cover, in order."""
+    unknown = set(reads) - set(parts)
+    if unknown or not reads:
+        raise ValueError(
+            f"a network cannot read {sorted(unknown) or 'nothing'}: the "
+            f"observation's parts are {list(parts)}"
+        )
+    columns, start = [], 0
+    for name, width in parts.items():
+        if name in reads:
+            if columns and columns[-1][1] == start:
+                columns[-1][1] += width
+            else:
+                columns.append([start, start + width])
+        start += width
+    return columns
+
+
+def network_columns(env: Any, cfg_env: Any) -> tuple[list, list]:
+    """The observation columns the actor and the critic read.
+
+    The block's `actor_reads` and `critic_reads` go before the env's own.
+    """
+    return tuple(
+        _part_columns(
+            env.observation_parts, cfg_env.get(name) or getattr(env, name),
+        )
+        for name in ("actor_reads", "critic_reads")
+    )
+
+
 def publish_env_shapes(
     cfg_env: DictConfig,
-    obs_size: int,
+    actor_columns,
+    critic_columns,
     action_size: int,
     pixel_shape: tuple[int, ...] | None = None,
 ) -> None:
-    """Writes the observation, action and pixel shapes into the env block."""
+    """Writes the shapes the network blocks interpolate into the env block.
+
+    The columns are `network_columns`', or those a checkpoint was saved with.
+    """
+    actor, critic = (
+        [[int(start), int(stop)] for start, stop in columns]
+        for columns in (actor_columns, critic_columns)
+    )
     with open_dict(cfg_env):
-        cfg_env.obs_size = int(obs_size)
+        cfg_env.actor_columns, cfg_env.critic_columns = actor, critic
+        cfg_env.obs_size = sum(stop - start for start, stop in actor)
+        cfg_env.critic_obs_size = sum(stop - start for start, stop in critic)
         cfg_env.action_size = int(action_size)
-        cfg_env.obs_action_size = int(obs_size) + int(action_size)
+        cfg_env.obs_action_size = cfg_env.critic_obs_size + int(action_size)
         cfg_env.pixel_shape = (
             None if pixel_shape is None else [int(d) for d in pixel_shape]
         )
@@ -302,8 +406,13 @@ def build_playground_env(
     vision: bool = False,
     max_episode_steps: int | None = None,
     num_threads: int | None = None,
+    randomize: Mapping[str, tuple[float, float]] | None = None,
 ) -> EnvBundle:
-    """Instantiates vectorized training and test drivers for `mujoco_playground` tasks."""
+    """Instantiates vectorized training and test drivers for `mujoco_playground` tasks.
+
+    `randomize` is what `PhysicsRandomization` takes. Only training episodes draw
+    their physics: evaluation and playback keep the task's, so scores compare.
+    """
     def load(nworld: int):
         return load_playground_env(
             env_name, impl=impl, naconmax=naconmax, njmax=njmax,
@@ -316,6 +425,9 @@ def build_playground_env(
     # Pixels come from warp's renderer, so a vision replay stays on warp.
     if mode == "play" and not vision:
         func_env.metadata["impl"] = "native"
+    if randomize:
+        test_func_env = test_func_env.randomized(randomize, nominal=True)
+        func_env = func_env.randomized(randomize, nominal=mode == "play")
     max_steps = int(max_episode_steps or env_cfg.episode_length)
     if impl == BATCH_IMPL:
         driver = functools.partial(BatchVectorEnv, num_threads=num_threads)
