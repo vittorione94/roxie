@@ -16,9 +16,13 @@ Steering what the learner trains on is the replay's job instead
 like any other env to the rollout, the agents and the replay.
 """
 
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 import numpy as np
+from gymnasium import spaces
 
 from roxie.environment import functional
 from roxie.environment.loader import (
@@ -30,12 +34,13 @@ from roxie.environment.loader import (
 from roxie.environment.vector import (
     UNCAPPED_EVAL_STEPS,
     BatchVectorEnv,
+    JaxVectorEnv,
     Timestep,
     VecState,
 )
 
 
-def allocate_worlds(weights, total: int) -> tuple[int, ...]:
+def allocate_worlds(weights: Sequence[float], total: int) -> tuple[int, ...]:
     """Splits `total` worlds over tasks in proportion to `weights`.
 
     Largest-remainder rounding, so the counts sum to `total` exactly, and every
@@ -61,7 +66,9 @@ def allocate_worlds(weights, total: int) -> tuple[int, ...]:
     return tuple(int(c) for c in counts)
 
 
-def spread_columns(obs, columns, width: int):
+def spread_columns(
+    obs: jnp.ndarray, columns: Sequence[Sequence[int]], width: int
+) -> jnp.ndarray:
     """Places an observation's columns at the ranges `columns` of a zero row."""
     out, start = jnp.zeros(obs.shape[:-1] + (width,), obs.dtype), 0
     for a, b in columns:
@@ -83,7 +90,12 @@ class TaskLayout:
         task_ids: Each world's task.
     """
 
-    def __init__(self, names, counts, task_parts):
+    def __init__(
+        self,
+        names: Iterable[str],
+        counts: Iterable[int],
+        task_parts: Sequence[Mapping[str, int]],
+    ) -> None:
         self.names = tuple(names)
         self.counts = tuple(int(c) for c in counts)
         self.parts = {}
@@ -104,7 +116,7 @@ class TaskLayout:
         self.task_ids = np.repeat(np.arange(len(self.names)), self.counts)
         self._eye = np.eye(len(self.names), dtype=np.float32)
 
-    def compose(self, observations):
+    def compose(self, observations: Sequence[jnp.ndarray]) -> jnp.ndarray:
         """Pads each task's `(n_k, D_k)` observations and appends the one-hot."""
         rows = []
         for k, obs in enumerate(observations):
@@ -118,7 +130,7 @@ class TaskLayout:
         return jnp.concatenate(rows, axis=0)
 
 
-def _shared_action_space(envs):
+def _shared_action_space(envs: Sequence[JaxVectorEnv]) -> spaces.Box:
     """The one action space every task agrees on."""
     first = envs[0].single_action_space
     for env in envs[1:]:
@@ -132,7 +144,9 @@ def _shared_action_space(envs):
     return first
 
 
-def _task_metrics(names, steps):
+def _task_metrics(
+    names: Sequence[str], steps: Sequence[Timestep]
+) -> dict[str, jnp.ndarray]:
     """One value per task per step: its worlds' mean reward and own metrics.
 
     Shaped `(1,)` rather than per world, since a task's metric means nothing
@@ -155,16 +169,23 @@ def _task_metrics(names, steps):
 class _TaskParams:
     """The per-task `params` hooks, over a tuple of each task's own params."""
 
-    def __init__(self, envs, layout):
+    def __init__(
+        self, envs: Sequence[JaxVectorEnv], layout: TaskLayout
+    ) -> None:
         self._funcs = tuple(env.func_env for env in envs)
         self._slices = layout.slices
         self.metadata = dict(getattr(self._funcs[0], "metadata", {}) or {})
 
-    def init_params(self):
+    def init_params(self) -> tuple | None:
         params = tuple(f.init_params() for f in self._funcs)
         return None if all(p is None for p in params) else params
 
-    def observe_params(self, params, info, terminated):
+    def observe_params(
+        self,
+        params: tuple | None,
+        info: dict[str, Any],
+        terminated: jnp.ndarray,
+    ) -> tuple | None:
         if params is None:
             return None
         return tuple(
@@ -173,7 +194,7 @@ class _TaskParams:
                 self._funcs, params, info["tasks"], self._slices)
         )
 
-    def epoch_refresh(self, params):
+    def epoch_refresh(self, params: tuple | None) -> tuple[tuple | None, bool]:
         if params is None:
             return None, False
         out = [f.epoch_refresh(p) for f, p in zip(self._funcs, params)]
@@ -197,7 +218,7 @@ class MultiTaskEnv:
         num_envs: The batch width, every task's worlds together.
     """
 
-    def __init__(self, envs: dict):
+    def __init__(self, envs: dict[str, JaxVectorEnv]) -> None:
         self.envs = tuple(envs.values())
         self.layout = TaskLayout(
             envs, [env.num_envs for env in self.envs],
@@ -236,10 +257,15 @@ class MultiTaskEnv:
         self.metadata = dict(self.envs[0].metadata)
         self.func_env = _TaskParams(self.envs, self.layout)
 
-    def _params(self, params):
+    def _params(self, params: tuple | None) -> tuple:
         return (None,) * len(self.envs) if params is None else params
 
-    def reset(self, key, params=None, num_envs: int | None = None):
+    def reset(
+        self,
+        key: jax.Array,
+        params: tuple | None = None,
+        num_envs: int | None = None,
+    ) -> tuple[VecState, Timestep]:
         """Fresh episodes for every task's worlds."""
         if num_envs is not None and int(num_envs) != self.num_envs:
             raise ValueError(
@@ -257,7 +283,9 @@ class MultiTaskEnv:
             obs=obs, reward=zeros, terminated=false, truncated=false, info={},
         )
 
-    def teacher_observation(self, state, key, params=None):
+    def teacher_observation(
+        self, state: VecState, key: jax.Array, params: tuple | None = None
+    ) -> jnp.ndarray:
         """What a teacher sees of every world, composed as `obs` is.
 
         Raises:
@@ -282,7 +310,14 @@ class MultiTaskEnv:
             self.task_names, self.task_counts, [{"state": w} for w in widths],
         ).compose(seen)
 
-    def step(self, state, action, key, reset_pool=None, params=None):
+    def step(
+        self,
+        state: VecState,
+        action: jnp.ndarray,
+        key: jax.Array,
+        reset_pool: VecState | None = None,
+        params: tuple | None = None,
+    ) -> tuple[VecState, Timestep]:
         """Steps every task on its own block of the batch."""
         keys = jax.random.split(key, len(self.envs))
         pools = (reset_pool.env_state if reset_pool is not None
@@ -313,10 +348,10 @@ class MultiTaskEnv:
 
 
 def build_multitask_env(
-    tasks,
+    tasks: Mapping[str, Any],
     *,
-    task_defaults=None,
-    weights=None,
+    task_defaults: Mapping[str, Any] | None = None,
+    weights: Mapping[str, float] | None = None,
     mode: str = "train",
     num_envs: int = 1,
     test_episodes: int = 1,

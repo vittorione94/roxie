@@ -10,13 +10,15 @@ converged loss.
 """
 
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, NoReturn, Self
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from gymnasium import spaces
 
-from roxie.agents.agent import Agent
+from roxie.agents.agent import Agent, TrainState
+from roxie.agents.utils import Transition
 from roxie.utils.checkpoint import read_checkpoint
 from roxie.utils.math import scale_to_env
 from roxie.utils.precision import FLOAT
@@ -32,7 +34,9 @@ class PlayOnlyAgent(Agent):
     user who points `train.py` at a baseline sees is written once.
     """
 
-    def learn(self, agent_rng, n_steps=None):
+    def learn(
+        self, agent_rng: jax.Array, n_steps: int | None = None
+    ) -> NoReturn:
         raise NotImplementedError(
             f"{type(self).__name__} is a non-learning baseline and cannot be "
             f"trained — it has nothing to learn, and its acting cannot be "
@@ -40,7 +44,9 @@ class PlayOnlyAgent(Agent):
             f"`roxie/play.py` instead."
         )
 
-    def _compile_and_run(self, agent_rng, target_steps):
+    def _compile_and_run(
+        self, agent_rng: jax.Array, target_steps: int
+    ) -> NoReturn:
         """Unreachable: `learn` raises before it sizes a pass."""
         self.learn(agent_rng)
 
@@ -54,14 +60,14 @@ class NormalRandom(PlayOnlyAgent):
 
     def __init__(
         self,
-        env_obs_size,
-        env_action_size,
-        action_low,
-        action_high,
-        seed=0,
-        loc=0,
-        scale=1,
-    ):
+        env_obs_size: int,
+        env_action_size: int,
+        action_low: jnp.ndarray,
+        action_high: jnp.ndarray,
+        seed: int = 0,
+        loc: float = 0,
+        scale: float = 1,
+    ) -> None:
         self.loc = loc
         self.scale = scale
         self.action_size = env_action_size
@@ -69,24 +75,39 @@ class NormalRandom(PlayOnlyAgent):
         self.action_high = action_high
         self.np_random = np.random.RandomState(seed)
 
-    def select_action(self, observation, key=None, evaluate=False):
+    def select_action(
+        self,
+        observation: jnp.ndarray,
+        key: jax.Array | None = None,
+        evaluate: bool = False,
+    ) -> tuple[np.ndarray, None, dict]:
         return self._policy(observation), None, {}
 
-    def _policy(self, observations):
+    def _policy(self, observations: jnp.ndarray) -> np.ndarray:
         return self.np_random.normal(self.loc, self.scale, self.action_size)
 
 
 class UniformRandom(PlayOnlyAgent):
     """Random agent producing actions from uniform distributions."""
 
-    def initialize(self, observation_space, action_size, seed=None):
+    def initialize(
+        self,
+        observation_space: spaces.Space,
+        action_size: int,
+        seed: int | None = None,
+    ) -> None:
         self.action_size = action_size
         self.np_random = np.random.RandomState(seed)
 
-    def select_action(self, observation, key=None, evaluate=False):
+    def select_action(
+        self,
+        observation: jnp.ndarray,
+        key: jax.Array | None = None,
+        evaluate: bool = False,
+    ) -> tuple[np.ndarray, None, dict]:
         return self._policy(observation), None, {}
 
-    def _policy(self, observations):
+    def _policy(self, observations: jnp.ndarray) -> np.ndarray:
         return self.np_random.uniform(-1, 1, self.action_size)
 
 
@@ -114,7 +135,7 @@ class OrnsteinUhlenbeck(PlayOnlyAgent):
         clip: float = 2.0,
         mu: float = 0.0,
         seed: int = 0,
-    ):
+    ) -> None:
         self.action_size = int(env_action_size)
         self.action_low = action_low
         self.action_high = action_high
@@ -136,7 +157,7 @@ class OrnsteinUhlenbeck(PlayOnlyAgent):
     def select_action(
         self,
         observation: jnp.ndarray,
-        key: jax.Array = None,
+        key: jax.Array | None = None,
         evaluate: bool = False,
     ) -> tuple[jnp.ndarray, None, dict]:
         """The agent contract's one acting method, minus its keyword-only half:
@@ -160,8 +181,14 @@ class OrnsteinUhlenbeck(PlayOnlyAgent):
         action = scale_to_env(self.actions, self.action_low, self.action_high)
         return action, None, {}
 
-    def buffer_transitions(self, transition, next_obs, *, state=None,
-                           update_stats=True):
+    def buffer_transitions(
+        self,
+        transition: Transition,
+        next_obs: jnp.ndarray,
+        *,
+        state: TrainState | None = None,
+        update_stats: bool = True,
+    ) -> None:
         # Nothing to store; a fresh episode starts from zero noise.
         if self.actions is not None:
             done = jnp.logical_or(transition.terminal, transition.truncation)
@@ -180,7 +207,9 @@ class OrnsteinUhlenbeck(PlayOnlyAgent):
         }
 
     # Only the payload is overridden, so `Agent`'s reader still reads it.
-    def checkpoint_payload(self, *, extra_metadata=None, **_):
+    def checkpoint_payload(
+        self, *, extra_metadata: dict[str, Any] | None = None, **_: Any
+    ) -> dict[str, Any]:
         return {
             "format_version": 1,
             "hyperparams": self._export_hyperparams(),
@@ -190,7 +219,9 @@ class OrnsteinUhlenbeck(PlayOnlyAgent):
         }
 
     @classmethod
-    def load(cls, path, env_obs_size: int, env_act_size: int, **_):
+    def load(
+        cls, path: str | Path, env_obs_size: int, env_act_size: int, **_: Any
+    ) -> Self:
         path = Path(path).resolve()
         loaded = read_checkpoint(path)
         hyper = loaded.get("hyperparams", {}) or {}
@@ -213,14 +244,24 @@ class OrnsteinUhlenbeck(PlayOnlyAgent):
 class Constant(PlayOnlyAgent):
     """Agent producing a unique constant action."""
 
-    def __init__(self, constant=0.0):
+    def __init__(self, constant: float = 0.0) -> None:
         self.constant = constant
 
-    def initialize(self, observation_space, action_size, seed=None):
+    def initialize(
+        self,
+        observation_space: spaces.Space,
+        action_size: int,
+        seed: int | None = None,
+    ) -> None:
         self.action_size = action_size
 
-    def select_action(self, observation, key=None, evaluate=False):
+    def select_action(
+        self,
+        observation: jnp.ndarray,
+        key: jax.Array | None = None,
+        evaluate: bool = False,
+    ) -> tuple[np.ndarray, None, dict]:
         return self._policy(observation), None, {}
 
-    def _policy(self, observations):
+    def _policy(self, observations: jnp.ndarray) -> np.ndarray:
         return np.full(self.action_size, self.constant)

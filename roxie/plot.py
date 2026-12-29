@@ -18,8 +18,11 @@ wandb was enabled — so the figure never depends on a network round-trip.
 """
 
 import argparse
+from collections.abc import Iterable, Sequence
+
 import pandas as pd
 import matplotlib.pyplot as plt
+from matplotlib.axes import Axes
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, PathPatch
 from matplotlib.path import Path as MplPath
@@ -28,6 +31,9 @@ from pathlib import Path
 
 
 LOG_NAME = "log.csv"
+
+# Each task's runs, by `(agent, cell)`.
+Grid = dict[str, dict[tuple[str, str], pd.DataFrame]]
 
 
 def run_label(csv_path: Path, root: Path | None = None) -> str:
@@ -48,7 +54,7 @@ def run_label(csv_path: Path, root: Path | None = None) -> str:
     return csv_path.stem
 
 
-def discover_runs(paths):
+def discover_runs(paths: Iterable[str | Path]) -> list[tuple[str, Path]]:
     """Expand the given files/directories into (label, csv_path) pairs.
 
     Directories are searched recursively for ``log.csv`` files; plain files are
@@ -89,7 +95,9 @@ def discover_runs(paths):
     return runs
 
 
-def wallclock_unit(runs):
+def wallclock_unit(
+    runs: Sequence[tuple[str, pd.DataFrame]]
+) -> tuple[str, float]:
     """Pick a wall-clock unit ('s' / 'min' / 'h') that suits the longest run.
 
     Returns ``(name, divisor)``; runs without a ``sys/time/total_s`` column are
@@ -106,7 +114,7 @@ def wallclock_unit(runs):
     return 'seconds', 1.0
 
 
-def load_runs(paths):
+def load_runs(paths: Iterable[str | Path]) -> list[tuple[str, pd.DataFrame]]:
     """Load each discovered CSV into a (label, DataFrame) pair, skipping unreadable ones."""
     runs = []
     for label, csv_path in discover_runs(paths):
@@ -191,14 +199,14 @@ def cell_device(cell: str) -> str:
     return "gpu" if cell.endswith("_gpu") else "cpu"
 
 
-def split_groups(grid):
+def split_groups(grid: Grid) -> list[tuple[tuple[str, str], Grid]]:
     """``[((suite, device), subgrid), ...]`` — the grid partitioned into figures.
 
     Suite is the task implementation and device is where the run executed. Both
     have to split: overlaying two physics models hides an algorithm gap behind a
     physics one, and overlaying two devices puts fourteen curves in a panel.
     """
-    groups: dict[tuple[str, str], dict] = {}
+    groups: dict[tuple[str, str], Grid] = {}
     for task, cells in grid.items():
         for (agent, cell), df in cells.items():
             key = (CELL_SUITE.get(cell, cell), cell_device(cell))
@@ -206,14 +214,14 @@ def split_groups(grid):
     return sorted(groups.items())
 
 
-def group_output(stem: str, suite: str, device: str, theme: str) -> str:
+def group_output(stem: str | Path, suite: str, device: str, theme: str) -> str:
     """``images/release`` -> ``images/release-dm_control-cpu-dark.png``."""
     path = Path(stem)
     parts = [path.name, suite, device] + ([theme] if theme == "dark" else [])
     return str(path.with_name("-".join(parts) + ".png"))
 
 
-def discover_grid(root: Path):
+def discover_grid(root: Path) -> Grid:
     """Walk a release tree into {task: {(agent, cell): DataFrame}}.
 
     Expects ``<root>/<task>/<cell>/<agent>/<stamp>/log.csv``, which is the
@@ -223,7 +231,7 @@ def discover_grid(root: Path):
     stamps are named on stdout, because a re-run at a changed config is exactly
     what that rule silently resolves.
     """
-    grid: dict[str, dict[tuple[str, str], pd.DataFrame]] = {}
+    grid: Grid = {}
     stamps: dict[tuple[str, str, str], list[str]] = {}
     for csv_path in sorted(root.rglob(LOG_NAME)):
         rel = csv_path.parent.relative_to(root).parts
@@ -246,19 +254,19 @@ def discover_grid(root: Path):
     return grid
 
 
-def final_score(df) -> float:
+def final_score(df: pd.DataFrame) -> float:
     """The mean of the last `FINAL_EVALS` evaluations, not the last one alone."""
     return float(df["test/score"].tail(FINAL_EVALS).mean())
 
 
-def _axis_series(df, axis: str):
+def _axis_series(df: pd.DataFrame, axis: str) -> tuple[pd.Series, str]:
     """``(x, label, limit)`` for one run on either the step or the wall-clock axis."""
     if axis == "steps":
         return df["steps"] / 1e6, "environment steps (millions)"
     return df["sys/time/total_s"] / 3600.0, "wall-clock (hours)"
 
 
-def _style_axes(ax, tokens):
+def _style_axes(ax: Axes, tokens: dict[str, str]) -> None:
     ax.set_facecolor(tokens["surface"])
     ax.grid(True, linewidth=0.6, color=tokens["grid"])
     ax.set_axisbelow(True)
@@ -270,7 +278,11 @@ def _style_axes(ax, tokens):
                    width=0.8, color=tokens["axis"])
 
 
-def _place_labels(ax, entries, tokens):
+def _place_labels(
+    ax: Axes,
+    entries: Sequence[tuple[float, str, str, float]],
+    tokens: dict[str, str],
+) -> None:
     """Direct-label each curve at its end, pushed apart so the text never overlaps.
 
     Entries are `(y, agent, colour, x_fraction)`. The label sits in the gutter
@@ -299,7 +311,9 @@ def _place_labels(ax, entries, tokens):
                 transform=gutter, color=tokens["secondary"], clip_on=False)
 
 
-def plot_release(grid, output: str, suite: str, device: str, theme: str):
+def plot_release(
+    grid: Grid, output: str, suite: str, device: str, theme: str
+) -> None:
     """One release figure: a column per task, the step axis over the clock axis.
 
     Two captioned halves separated by a rule — the two policy families on
@@ -420,7 +434,14 @@ def plot_release(grid, output: str, suite: str, device: str, theme: str):
     print(f"Wrote {output}")
 
 
-def _rounded_barh(ax, y, width, height, color, radius_frac=0.45):
+def _rounded_barh(
+    ax: Axes,
+    y: float,
+    width: float,
+    height: float,
+    color: str,
+    radius_frac: float = 0.45,
+) -> None:
     """A horizontal bar with its value end rounded and its baseline end square."""
     r = min(height * radius_frac, abs(width))
     verts = [(0, y - height / 2), (width - r, y - height / 2)]
@@ -434,7 +455,7 @@ def _rounded_barh(ax, y, width, height, color, radius_frac=0.45):
                            zorder=3))
 
 
-def plot_speed(grid, output: str, theme: str):
+def plot_speed(grid: Grid, output: str, theme: str) -> None:
     """Wall-clock per 100M environment steps, per agent, backend against backend.
 
     A rate rather than a total, because a run that has not reached the step
@@ -529,7 +550,7 @@ def plot_speed(grid, output: str, theme: str):
     print(f"Wrote {output}")
 
 
-def write_table(grid, output: str):
+def write_table(grid: Grid, output: str) -> None:
     """The table view the low-contrast palette slots owe the reader."""
     tasks = sorted(grid)
     agents = [a for _, family in FAMILIES for a in family]
@@ -566,7 +587,7 @@ def write_table(grid, output: str):
     print(f"Wrote {output}")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Generate learning curves from one or more run log CSVs.")
     parser.add_argument("--csv-path", "--path", dest="csv_path", required=True, nargs="+", type=str,
                         help="Path(s) to log.csv files and/or directories, which are searched "
@@ -585,7 +606,7 @@ def main():
     args = parser.parse_args()
 
     if args.grid:
-        grid: dict[str, dict[tuple[str, str], pd.DataFrame]] = {}
+        grid: Grid = {}
         for raw in args.csv_path:
             for task, cells in discover_grid(Path(raw)).items():
                 grid.setdefault(task, {}).update(cells)

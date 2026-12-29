@@ -1,21 +1,36 @@
 """Trainer utility for managing the training loop, checkpoints, and epoch metrics."""
 import os
 import time
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import jax
+import jax.numpy as jnp
 import orbax.checkpoint as ocp
 from flax import nnx
 
+from roxie.agents.agent import Agent
 from roxie.agents.hyperparams import OffPolicyHyperparams
+from roxie.environment.multitask import TaskLayout
 from roxie.utils import logger
 from roxie.utils.checkpoint import CHECKPOINTS_DIRNAME
+from roxie.utils.curriculum import LearningProgressTasks, WeightedTasks
 from roxie.utils.math import column_ranges
 from roxie.utils.playback import load_config
-from roxie.utils.rollout import ChunkSums, RolloutState, build_rollout
+from roxie.utils.rollout import (
+    ChunkSums,
+    Rollout,
+    RolloutState,
+    VectorEnv,
+    build_rollout,
+)
 
 
-def check_resumed_tasks(checkpoint, environment, metadata) -> None:
+def check_resumed_tasks(
+    checkpoint: str | Path, environment: VectorEnv, metadata: dict[str, Any]
+) -> None:
     """Refuses to resume a multi-task run into an env that lays its tasks out anew.
 
     Equal-width tasks in another order pass every shape check, and would each
@@ -37,7 +52,9 @@ def check_resumed_tasks(checkpoint, environment, metadata) -> None:
         )
 
 
-def _new_epoch_acc(metric_keys, num_tasks=0):
+def _new_epoch_acc(
+    metric_keys: Iterable[str], num_tasks: int = 0
+) -> dict[str, Any]:
     """Per-epoch accumulators, reset at every epoch boundary.
 
     `sums` is the `ChunkSums` `rollout.collect` returns per chunk, summed; it
@@ -61,10 +78,17 @@ class Trainer:
     """
 
     def __init__(
-        self, output_dir, steps=int(1e7), epoch_steps=int(3e5), save_steps=int(1e5),
-        show_progress=True, replace_checkpoint=False,
-        save_buffer=False, resume=None, curriculum=None,
-    ):
+        self,
+        output_dir: str,
+        steps: int = int(1e7),
+        epoch_steps: int = int(3e5),
+        save_steps: int = int(1e5),
+        show_progress: bool = True,
+        replace_checkpoint: bool = False,
+        save_buffer: bool = False,
+        resume: dict[str, Any] | None = None,
+        curriculum: WeightedTasks | LearningProgressTasks | None = None,
+    ) -> None:
         self.max_steps = steps
         self.epoch_steps = epoch_steps
         self.save_steps = save_steps
@@ -83,7 +107,7 @@ class Trainer:
         self.curriculum = curriculum
         self._checkpoint_manager = None
 
-    def _warmup_iters(self, memory_warmup, num_envs):
+    def _warmup_iters(self, memory_warmup: int, num_envs: int) -> int:
         """Zero when a resume restored a populated buffer — refilling would add
         random-action transitions to a trained policy's data."""
         if self.skip_warmup:
@@ -92,7 +116,7 @@ class Trainer:
             return 0
         return memory_warmup // num_envs
 
-    def _checkpoints(self):
+    def _checkpoints(self) -> ocp.CheckpointManager:
         """The run's `checkpoints/` manager, opened on first save.
 
         Saves are asynchronous — `checkpoint_payload` hands over host arrays, so
@@ -108,7 +132,14 @@ class Trainer:
             )
         return self._checkpoint_manager
 
-    def _save(self, agent, epochs, episodes, gradient_steps, layout=None):
+    def _save(
+        self,
+        agent: Agent,
+        epochs: int,
+        episodes: int | jnp.ndarray,
+        gradient_steps: int,
+        layout: TaskLayout | None = None,
+    ) -> None:
         """Write a checkpoint, tagged with the progress needed to resume it.
 
         `layout` is a multi-task env's `TaskLayout`, or None for a single task.
@@ -134,7 +165,7 @@ class Trainer:
         )
 
     @staticmethod
-    def _crossed(prev_steps, steps, stride):
+    def _crossed(prev_steps: int, steps: int, stride: int) -> bool:
         """Did the step count cross a multiple of `stride` this chunk?
 
         Both cadences are locked to the ABSOLUTE step grid rather than counted
@@ -150,7 +181,7 @@ class Trainer:
         """
         return prev_steps // stride < steps // stride
 
-    def _init_counters(self):
+    def _init_counters(self) -> tuple[int, int, int]:
         """Seed the run counters from the resume metadata (all zeros for a fresh
         run), so `steps` keeps meaning total env steps across a restart."""
         self.steps = self.initial_steps
@@ -158,7 +189,7 @@ class Trainer:
                 self.initial_gradient_steps)
 
     @staticmethod
-    def _precompile_update(agent, agent_key):
+    def _precompile_update(agent: Agent, agent_key: jax.Array) -> jax.Array:
         """Compile the gradient step once the buffer holds warmup data. Returns
         the advanced key. No-op for agents without the update contract."""
 
@@ -180,7 +211,7 @@ class Trainer:
         return agent_key
 
     @staticmethod
-    def _collect_steps(agent, num_envs):
+    def _collect_steps(agent: Agent, num_envs: int) -> int:
         """Env steps per `rollout.collect` call — the loop's unit of work.
 
         ONE `steps_between_updates` window, so the chunk ends exactly where the
@@ -196,7 +227,7 @@ class Trainer:
         return max(1, between // int(num_envs))
 
     @staticmethod
-    def _bench(bench_steps, bench_t0, obs):
+    def _bench(bench_steps: int, bench_t0: float, obs: jnp.ndarray) -> None:
         """One throughput print, after the first few chunks. Blocks on the
         loop's output first, so this times real work rather than dispatch."""
         jax.block_until_ready(obs)
@@ -206,7 +237,14 @@ class Trainer:
             flush=True,
         )
 
-    def run(self, agent, environment, test_environment, num_envs, rngs):
+    def run(
+        self,
+        agent: Agent,
+        environment: VectorEnv,
+        test_environment: VectorEnv | None,
+        num_envs: int,
+        rngs: nnx.Rngs,
+    ) -> None:
         """Builds the backend rollout, then trains `agent` on it.
 
         A play-only baseline from `agents.basic` does not belong here and says
@@ -229,7 +267,13 @@ class Trainer:
             if self._checkpoint_manager is not None:
                 self._checkpoint_manager.close()
 
-    def _run(self, agent, rollout, rstate: RolloutState, rngs):
+    def _run(
+        self,
+        agent: Agent,
+        rollout: Rollout,
+        rstate: RolloutState,
+        rngs: nnx.Rngs,
+    ) -> None:
         start_time = last_epoch_time = time.time()
         layout = getattr(rollout.environment, "layout", None)
         num_envs = rollout.num_envs
@@ -321,9 +365,19 @@ class Trainer:
             if stop_training:
                 break
 
-    def _end_of_epoch(self, agent, acc, rollout, rstate, *,
-                      epochs, episodes, gradient_steps, start_time,
-                      last_epoch_time):
+    def _end_of_epoch(
+        self,
+        agent: Agent,
+        acc: dict[str, Any],
+        rollout: Rollout,
+        rstate: RolloutState,
+        *,
+        epochs: int,
+        episodes: int | jnp.ndarray,
+        gradient_steps: int,
+        start_time: float,
+        last_epoch_time: float,
+    ) -> tuple[int, dict[str, Any]]:
         """The epoch boundary: reset exploration noise, run the held-out eval,
         store and dump the epoch's metrics. Returns `(epochs, acc)`.
 
@@ -365,8 +419,16 @@ class Trainer:
         logger.dump(step=self.steps)
         return epochs, _new_epoch_acc(rollout.metric_keys, len(rollout.task_names))
 
-    def _checkpoint_if_due(self, agent, *, epochs, episodes,
-                           gradient_steps, prev_steps, layout=None):
+    def _checkpoint_if_due(
+        self,
+        agent: Agent,
+        *,
+        epochs: int,
+        episodes: int | jnp.ndarray,
+        gradient_steps: int,
+        prev_steps: int,
+        layout: TaskLayout | None = None,
+    ) -> bool:
         """Saves on the save cadence and at the step budget.
 
         Returns:
@@ -379,7 +441,9 @@ class Trainer:
         return stop_training
 
     @staticmethod
-    def _epoch_stats(sums, scores, lengths):
+    def _epoch_stats(
+        sums: ChunkSums, scores: jnp.ndarray, lengths: jnp.ndarray
+    ) -> tuple[int, float, float, float, float]:
         """(n, mean/std of return, mean/std of length) over episodes that
         completed this epoch, falling back to the in-flight per-env counters when
         none did (episodes longer than an epoch) so the line is never blank."""
@@ -393,14 +457,14 @@ class Trainer:
         mean_len = float(sums.length / sums.count)
 
         # Clamped against tiny negative variances from float round-off.
-        def std(total_sq, mean):
+        def std(total_sq: jnp.ndarray, mean: float) -> float:
             return float(np.sqrt(max(float(total_sq / sums.count) - mean ** 2, 0.0)))
 
         return (n, mean_ret, std(sums.ret_sq, mean_ret),
                 mean_len, std(sums.length_sq, mean_len))
 
     @staticmethod
-    def _task_scores(sums):
+    def _task_scores(sums: ChunkSums) -> np.ndarray:
         """Each task's mean finished-episode return; nan where none finished."""
         if sums.task_ret is None:
             return np.zeros(0)
@@ -408,9 +472,20 @@ class Trainer:
         return np.where(count > 0, ret / np.maximum(count, 1.0), np.nan)
 
     def _store_epoch_metrics(
-        self, agent, stats, acc, *, epochs, episodes, sps, gradient_steps,
-        times, tasks=((), (), None),
-    ):
+        self,
+        agent: Agent,
+        stats: tuple[int, float, float, float, float],
+        acc: dict[str, Any],
+        *,
+        epochs: int,
+        episodes: int | jnp.ndarray,
+        sps: float,
+        gradient_steps: int,
+        times: tuple[float, float],
+        tasks: tuple[
+            Sequence[str], Sequence[float] | np.ndarray, np.ndarray | None,
+        ] = ((), (), None),
+    ) -> None:
         """Store one epoch's metrics under the shared namespace scheme.
 
         `tasks` is a multi-task env's `(names, scores, weights)`: each task's
@@ -473,7 +548,12 @@ class Trainer:
             pass
 
     @staticmethod
-    def _store_test_metrics(scores, lengths, start_obs, tasks=None):
+    def _store_test_metrics(
+        scores: jnp.ndarray,
+        lengths: jnp.ndarray,
+        start_obs: jnp.ndarray,
+        tasks: tuple[tuple[str, ...], np.ndarray] | None = None,
+    ) -> None:
         """Stored, not printed: the eval runs just before `logger.dump()`, so its
         stats land in the same dump as the training stats.
 

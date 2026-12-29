@@ -1,12 +1,13 @@
 """Soft Actor-Critic (SAC) agent."""
 
 import functools
-from typing import Any
+from collections.abc import Callable, Sequence
 
 import hydra
 import jax
 import jax.numpy as jnp
 from flax import nnx
+from omegaconf import DictConfig
 
 from roxie.agents.agent import Agent, LearningOutput, TrainState
 from roxie.agents.hyperparams import SACHyperparams, build_hyperparams
@@ -28,6 +29,7 @@ from roxie.losses.actor_losses import (
 from roxie.losses.critic_losses import sac_critic_loss_fn
 from roxie.models.actors import stochastic_step_fn
 from roxie.utils.math import (
+    ObsStats,
     normalize_obs,
     obs_mean_std,
     scale_to_env,
@@ -37,23 +39,25 @@ from roxie.utils.math import (
 class LogAlpha(nnx.Module):
     """Wraps the log entropy temperature parameter as an NNX module."""
 
-    def __init__(self, init_value: float = 0.0):
+    def __init__(self, init_value: float = 0.0) -> None:
         self.log_alpha = nnx.Param(jnp.array(init_value, dtype=jnp.float32))
 
 
 def _sac_grad_step(
-    nodes,
+    nodes: tuple[TrainState, LogAlpha, nnx.Optimizer],
     key: jax.Array,
-    update_actor,
+    update_actor: jnp.ndarray | None,
     *,
     hp: SACHyperparams,
-    replay_sample_fn,
+    replay_sample_fn: Callable,
     target_entropy: float,
-    action_low: float,
-    action_high: float,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
     obs_mean: jnp.ndarray,
     obs_std: jnp.ndarray,
-):
+) -> tuple[
+    jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray], dict[str, jnp.ndarray],
+]:
     """Executes a single SAC gradient step updating critic, actor, and entropy temperature."""
     state, log_alpha_module, alpha_optimizer = nodes
 
@@ -79,7 +83,9 @@ def _sac_grad_step(
     )
     state.critic_optimizer.update(state.critic, critic_grads)
 
-    def _actor_update(operand):
+    def _actor_update(
+        operand: tuple[TrainState, LogAlpha, nnx.Optimizer]
+    ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
         st, la, aopt = operand
         (actor_loss, (log_probs, actor_aux)), actor_grads = nnx.value_and_grad(
             sac_actor_loss_fn, has_aux=True
@@ -108,7 +114,9 @@ def _sac_grad_step(
             aopt.update(la, alpha_grads)
         return actor_loss, actor_aux
 
-    def _skip_actor_update(operand):
+    def _skip_actor_update(
+        operand: tuple[TrainState, LogAlpha, nnx.Optimizer]
+    ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
         zero = jnp.array(0.0, dtype=critic_loss.dtype)
         return zero, skipped_actor_aux(
             critic_loss.dtype, "alpha", "entropy", *state.imitation_keys
@@ -139,10 +147,10 @@ def _sac_grad_steps(
     key: jax.Array,
     n_steps: int,
     hp: SACHyperparams,
-    replay_sample_fn,
+    replay_sample_fn: Callable,
     target_entropy: float,
-    action_low: float,
-    action_high: float,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
 ) -> LearningOutput:
     """Runs one learning pass of SAC gradient steps via `jax.lax.scan`."""
     obs_mean, obs_std = obs_mean_std(state.obs_stats, hp.obs_norm_eps)
@@ -205,16 +213,16 @@ class SAC(Agent):
         env_action_size: int,
         action_low: jnp.ndarray,
         action_high: jnp.ndarray,
-        actor_config: dict,
-        critic_config: dict,
-        memory_config: dict,
+        actor_config: DictConfig,
+        critic_config: DictConfig,
+        memory_config: DictConfig,
         *,
-        hyperparams: SACHyperparams = None,
-        actor_optimizer_config: dict = None,
-        critic_optimizer_config: dict = None,
-        alpha_optimizer_config: dict = None,
-        env_task_counts=None,
-    ):
+        hyperparams: SACHyperparams | DictConfig | None = None,
+        actor_optimizer_config: DictConfig | None = None,
+        critic_optimizer_config: DictConfig | None = None,
+        alpha_optimizer_config: DictConfig | None = None,
+        env_task_counts: Sequence[int] | None = None,
+    ) -> None:
         self.hp = build_hyperparams(type(self).hyperparams_cls, hyperparams)
         self._bind_tasks(env_task_counts)
 
@@ -269,14 +277,14 @@ class SAC(Agent):
     def select_action(
         self,
         observation: jnp.ndarray,
-        key: jax.Array = None,
+        key: jax.Array | None = None,
         evaluate: bool = False,
         *,
-        actor: nnx.Module = None,
-        obs_stats: Any = None,
-        noise_module: nnx.Module = None,
-        critic: nnx.Module = None,
-    ) -> tuple[jnp.ndarray, jnp.ndarray, dict]:
+        actor: nnx.Module | None = None,
+        obs_stats: ObsStats | None = None,
+        noise_module: nnx.Module | None = None,
+        critic: nnx.Module | None = None,
+    ) -> tuple[jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray]]:
         """Selects an action given an observation using the stochastic policy."""
         del noise_module, critic
         if self.hp.normalize_observations:
@@ -298,7 +306,9 @@ class SAC(Agent):
             {},
         )
 
-    def _compile_and_run(self, agent_rng: jax.Array, target_steps: int):
+    def _compile_and_run(
+        self, agent_rng: jax.Array, target_steps: int
+    ) -> tuple[int, LearningOutput]:
         """Runs one fused learning pass to update the agent."""
         return target_steps, _sac_grad_steps(
             self.state,
@@ -313,7 +323,9 @@ class SAC(Agent):
             self.action_high,
         )
 
-    def _apply_extra_state(self, extra_state) -> None:
+    def _apply_extra_state(
+        self, extra_state: tuple[LogAlpha, nnx.Optimizer]
+    ) -> None:
         self.log_alpha_module, self.alpha_optimizer = extra_state
 
     def _export_hyperparams(self) -> dict:

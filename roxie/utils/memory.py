@@ -2,19 +2,40 @@
 
 import dataclasses
 import functools
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flashbax.buffers.flat_buffer import ExperiencePair, TransitionSample
-from flashbax.buffers.trajectory_buffer import TrajectoryBufferSample
+from flashbax.buffers.trajectory_buffer import (
+    TrajectoryBuffer,
+    TrajectoryBufferSample,
+    TrajectoryBufferState,
+)
+from flashbax.buffers.trajectory_queue import (
+    TrajectoryQueue,
+    TrajectoryQueueState,
+)
 
 from roxie.utils.math import finite_or_zero
+
+if TYPE_CHECKING:
+    from roxie.agents.utils import Transition
+
+# The off-policy agents' buffer, or PPO's queue.
+BufferState = TrajectoryBufferState | TrajectoryQueueState
 
 SCRUBBED_FIELDS = frozenset({"observation", "reward"})
 
 
-def _rows(state, key, row_weights, batch_size, sequence_length):
+def _rows(
+    state: TrajectoryBufferState,
+    key: jax.Array,
+    row_weights: jnp.ndarray,
+    batch_size: int,
+    sequence_length: int,
+) -> "Transition":
     """flashbax's trajectory sample, with the row drawn by `row_weights`.
 
     Everything but the row draw is `flashbax.buffers.trajectory_buffer.sample`
@@ -42,9 +63,16 @@ def _rows(state, key, row_weights, batch_size, sequence_length):
 
 
 @functools.partial(jax.jit, static_argnames=("replay",), donate_argnums=(0,))
-def _scan_add(buffer_state, transitions, *, replay):
+def _scan_add(
+    buffer_state: BufferState,
+    transitions: "Transition",
+    *,
+    replay: "ReplayManager",
+) -> BufferState:
     """Adds a (T, B, ...) block of transitions via a scanned loop over time."""
-    def add_one(bs, transition):
+    def add_one(
+        bs: BufferState, transition: "Transition"
+    ) -> tuple[BufferState, None]:
         return replay._store(bs, transition), None
 
     bs, _ = jax.lax.scan(add_one, buffer_state, transitions)
@@ -63,9 +91,16 @@ class ReplayManager:
             stream and weighting tasks is weighting rows.
     """
 
-    def __init__(self, buffer, prototype, *, time_axis: bool = False,
-                 task_ids=None, sample_batch_size: int | None = None,
-                 sample_sequence_length: int | None = None):
+    def __init__(
+        self,
+        buffer: TrajectoryBuffer | TrajectoryQueue,
+        prototype: "Transition",
+        *,
+        time_axis: bool = False,
+        task_ids: np.ndarray | None = None,
+        sample_batch_size: int | None = None,
+        sample_sequence_length: int | None = None,
+    ) -> None:
         self.buffer = buffer
         self.prototype = prototype
         self.time_axis = bool(time_axis)
@@ -77,7 +112,12 @@ class ReplayManager:
         self.can_sample = buffer.can_sample
         self._add_jit = None
 
-    def draw(self, buffer_state, key, task_weights=None):
+    def draw(
+        self,
+        buffer_state: TrajectoryBufferState,
+        key: jax.Array,
+        task_weights: jnp.ndarray | None = None,
+    ) -> TransitionSample | TrajectoryBufferSample:
         """One off-policy batch, its rows weighted by task when weights are set.
 
         Args:
@@ -105,27 +145,33 @@ class ReplayManager:
             second=jax.tree.map(lambda x: x[:, 1], sequence),
         ))
 
-    def init(self):
+    def init(self) -> BufferState:
         """Initializes an empty buffer state matching the prototype schema."""
         return self.buffer.init(self.prototype)
 
-    def add(self, buffer_state, transitions):
+    def add(
+        self, buffer_state: BufferState, transitions: "Transition"
+    ) -> BufferState:
         """Adds one env-step batch of transitions (leaves shaped (B, ...)) from host."""
         if self._add_jit is None:
             self._add_jit = jax.jit(self.add_in_trace, donate_argnums=(0,))
         return self._add_jit(buffer_state, transitions)
 
-    def add_in_trace(self, buffer_state, transitions):
+    def add_in_trace(
+        self, buffer_state: BufferState, transitions: "Transition"
+    ) -> BufferState:
         """Adds transitions directly within an active JAX trace."""
         return self._store(buffer_state, self.prepare(transitions))
 
-    def add_block(self, buffer_state, transitions):
+    def add_block(
+        self, buffer_state: BufferState, transitions: "Transition"
+    ) -> BufferState:
         """Adds a stacked (T, B, ...) block of transitions in a single scan dispatch."""
         return _scan_add(buffer_state, self.prepare(transitions), replay=self)
 
-    def prepare(self, transition):
+    def prepare(self, transition: "Transition") -> "Transition":
         """Filters unused fields and scrubs non-finite values from observations/rewards."""
-        def field(name):
+        def field(name: str) -> jnp.ndarray | None:
             value = getattr(transition, name)
             if value is None or getattr(self.prototype, name, None) is None:
                 return None
@@ -135,7 +181,9 @@ class ReplayManager:
             f.name: field(f.name) for f in dataclasses.fields(transition)
         })
 
-    def _store(self, buffer_state, transition):
+    def _store(
+        self, buffer_state: BufferState, transition: "Transition"
+    ) -> BufferState:
         """Dispatches an aligned transition to the Flashbax buffer."""
         if self.time_axis:
             transition = jax.tree.map(lambda x: x[:, None], transition)

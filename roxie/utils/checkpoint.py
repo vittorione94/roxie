@@ -3,15 +3,19 @@
 import dataclasses
 import re
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
 from flax import nnx
+from omegaconf import DictConfig
 
 from roxie.utils.precision import FLOAT
+
+if TYPE_CHECKING:
+    from roxie.agents.agent import Agent
 
 CHECKPOINTS_DIRNAME = "checkpoints"
 CHECKPOINT_ITEM = "default"
@@ -64,7 +68,7 @@ def find_checkpoint(path: str | Path) -> Path:
     )
 
 
-def _host_restore_args(metadata):
+def _host_restore_args(metadata: Any) -> Any:
     """Constructs RestoreArgs to load checkpoint arrays directly into host memory."""
     return jax.tree.map(
         lambda _a: ocp.RestoreArgs(restore_type=np.ndarray),
@@ -73,7 +77,9 @@ def _host_restore_args(metadata):
     )
 
 
-def _restore_args(metadata, only):
+def _restore_args(
+    metadata: Any, only: tuple[str, ...] | None
+) -> ocp.args.PyTreeRestore:
     """The `PyTreeRestore` of the whole payload, or of its `only` top-level keys."""
     if only is None:
         return ocp.args.PyTreeRestore(restore_args=_host_restore_args(metadata))
@@ -108,9 +114,9 @@ def read_checkpoint(
     )
 
 
-def _to_jax(tree):
+def _to_jax(tree: Any) -> Any:
     """Casts host NumPy leaves to JAX device arrays in the active float precision."""
-    def put(x):
+    def put(x: Any) -> Any:
         if not isinstance(x, np.ndarray):
             return x
         if np.issubdtype(x.dtype, np.floating):
@@ -120,7 +126,7 @@ def _to_jax(tree):
     return jax.tree.map(put, tree, is_leaf=lambda x: isinstance(x, np.ndarray))
 
 
-def _path_key(key):
+def _path_key(key: Any) -> str | int:
     """Extracts the attribute or index key name from a PyTree path entry."""
     for attr in ("key", "name", "idx"):
         if hasattr(key, attr):
@@ -136,7 +142,7 @@ class AgentCheckpointer:
         "actor_optimizer", "critic_optimizer",
     )
 
-    def __init__(self, agent):
+    def __init__(self, agent: "Agent") -> None:
         self.agent = agent
 
     def payload(
@@ -175,12 +181,12 @@ class AgentCheckpointer:
     @classmethod
     def build(
         cls,
-        agent_cls,
+        agent_cls: type["Agent"],
         path: str | Path,
         env_obs_size: int,
         env_act_size: int,
-        **config_blocks,
-    ):
+        **config_blocks: DictConfig | None,
+    ) -> "Agent":
         """Constructs an agent instance and restores its state from a checkpoint."""
         path = Path(path).resolve()
         loaded = read_checkpoint(path)
@@ -256,7 +262,7 @@ class AgentCheckpointer:
         return metadata
 
     @staticmethod
-    def restore_module(owner, name: str, source: Dict[str, Any]) -> None:
+    def restore_module(owner: Any, name: str, source: Dict[str, Any]) -> None:
         """Merges a single checkpointed parameter subtree into a live NNX module."""
         if name not in source:
             print(f"Info: '{name}' not in checkpoint; keeping live {name}.")
@@ -325,13 +331,13 @@ class AgentCheckpointer:
         )
         return False
 
-    def _restore_buffer(self, ckpt_buffer) -> bool:
+    def _restore_buffer(self, ckpt_buffer: Dict[str, Any]) -> bool:
         """Reconstructs Flashbax replay buffer state from host checkpoint arrays."""
         live = getattr(self.agent.state, "buffer_state", None)
         if live is None:
             return False
 
-        def take(path, leaf):
+        def take(path: tuple, leaf: jnp.ndarray) -> jnp.ndarray:
             node = ckpt_buffer
             for key in path:
                 node = node[_path_key(key)]

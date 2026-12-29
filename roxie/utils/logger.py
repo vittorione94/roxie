@@ -4,6 +4,9 @@ import datetime
 import os
 import subprocess
 import time
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import termcolor
@@ -20,7 +23,7 @@ _GPU_QUERY_FIELDS = (
 )
 
 
-def gpu_stats(prefix="sys/gpu"):
+def gpu_stats(prefix: str = "sys/gpu") -> dict[str, float]:
     """Samples per-GPU telemetry via nvidia-smi as a metric dictionary.
 
     Args:
@@ -54,7 +57,7 @@ def gpu_stats(prefix="sys/gpu"):
         if len(parts) != len(_GPU_QUERY_FIELDS):
             continue
 
-        def _f(x):
+        def _f(x: str) -> float | None:
             try:
                 return float(x)
             except ValueError:
@@ -76,17 +79,17 @@ def gpu_stats(prefix="sys/gpu"):
     return stats
 
 
-def log(msg, color="green"):
+def log(msg: str, color: str = "green") -> None:
     """Prints a formatted info message to stdout."""
     print(termcolor.colored(msg, color, attrs=["bold"]))
 
 
-def warning(msg, color="yellow"):
+def warning(msg: str, color: str = "yellow") -> None:
     """Prints a formatted warning message to stdout."""
     print(termcolor.colored("Warning: " + msg, color, attrs=["bold"]))
 
 
-def error(msg, color="red"):
+def error(msg: str, color: str = "red") -> None:
     """Prints a formatted error message to stdout."""
     print(termcolor.colored("Error: " + msg, color, attrs=["bold"]))
 
@@ -94,11 +97,11 @@ def error(msg, color="red"):
 class Backend:
     """Abstract base class for metric sinks."""
 
-    def log(self, data, step):
+    def log(self, data: dict[str, Any], step: int) -> None:
         """Logs aggregated metric data for a given step."""
         raise NotImplementedError
 
-    def close(self):
+    def close(self) -> None:
         """Closes resources associated with the backend."""
         pass
 
@@ -132,15 +135,15 @@ class ConsoleBackend(Backend):
         "sys/mem",
     )
 
-    def __init__(self, width=60):
+    def __init__(self, width: int = 60) -> None:
         self.width = width
         self.known_keys = set()
         self.rows = []
 
-    def _display_path(self, key):
+    def _display_path(self, key: str) -> str:
         return key
 
-    def _sort_key(self, path):
+    def _sort_key(self, path: str) -> list[tuple[int, str]]:
         segs = path.split("/")
         key = []
         for i in range(len(segs)):
@@ -149,7 +152,7 @@ class ConsoleBackend(Backend):
             key.append((rank, segs[i]))
         return key
 
-    def _rebuild_layout(self, keys):
+    def _rebuild_layout(self, keys: Iterable[str]) -> None:
         keys = set(keys)
         std_of = {k[:-4]: k for k in keys if k.endswith("/std") and k[:-4] in keys}
         merged = set(std_of.values())
@@ -171,7 +174,7 @@ class ConsoleBackend(Backend):
             self.rows.append((indent + leaf.replace("_", " "), k, std_of.get(k)))
 
     @staticmethod
-    def _fmt(val, pad=False):
+    def _fmt(val: Any, pad: bool = False) -> str:
         if val is None:
             return f"{'-':>8}" if pad else "-"
         if np.issubdtype(type(val), np.floating):
@@ -180,7 +183,7 @@ class ConsoleBackend(Backend):
             return f"{val:,}"
         return str(val)
 
-    def log(self, data, step):
+    def log(self, data: dict[str, Any], step: int) -> None:
         """Logs formatted table rows to stdout."""
         new_keys = [key for key in data if key not in self.known_keys]
         if new_keys:
@@ -214,12 +217,12 @@ class ConsoleBackend(Backend):
 class CSVBackend(Backend):
     """Appends metric rows to a CSV file, adjusting columns dynamically."""
 
-    def __init__(self, path):
+    def __init__(self, path: str | Path) -> None:
         self.log_file_path = path
         self.known_keys = set()
         self.final_keys = []
 
-    def log(self, data, step):
+    def log(self, data: dict[str, Any], step: int) -> None:
         """Logs a row of metrics to the CSV file."""
         new_keys = [key for key in data if key not in self.known_keys]
         first_row = len(self.known_keys) == 0
@@ -268,9 +271,20 @@ class CSVBackend(Backend):
 class WandbBackend(Backend):
     """Streams logged metrics to Weights & Biases."""
 
-    def __init__(self, project=None, entity=None, name=None, group=None,
-                 job_type=None, tags=None, mode="online", config=None, dir=None,
-                 relogin=True, **kwargs):
+    def __init__(
+        self,
+        project: str | None = None,
+        entity: str | None = None,
+        name: str | None = None,
+        group: str | None = None,
+        job_type: str | None = None,
+        tags: Iterable[str] | None = None,
+        mode: str = "online",
+        config: dict[str, Any] | None = None,
+        dir: str | None = None,
+        relogin: bool = True,
+        **kwargs: Any,
+    ) -> None:
         try:
             import wandb
         except ImportError as e:
@@ -297,16 +311,16 @@ class WandbBackend(Backend):
             **kwargs,
         )
 
-    def log(self, data, step):
+    def log(self, data: dict[str, Any], step: int) -> None:
         """Logs metrics to the active W&B run, filtering out None values."""
         self.run.log({k: v for k, v in data.items() if v is not None}, step=int(step))
 
-    def close(self):
+    def close(self) -> None:
         """Finishes the W&B run session."""
         self.run.finish()
 
 
-def default_backends(path, width=60):
+def default_backends(path: str | Path, width: int = 60) -> list[Backend]:
     """Constructs default Console and CSV logging backends."""
     return [ConsoleBackend(width=width), CSVBackend(os.path.join(path, "log.csv"))]
 
@@ -314,7 +328,13 @@ def default_backends(path, width=60):
 class Logger:
     """Accumulates and dispatches training metrics to active backends."""
 
-    def __init__(self, path=None, width=60, script_path=None, backends=None):
+    def __init__(
+        self,
+        path: str | None = None,
+        width: int = 60,
+        script_path: str | None = None,
+        backends: Iterable[Backend] | None = None,
+    ) -> None:
         self.path = path or str(time.time())
 
         if script_path:
@@ -340,11 +360,11 @@ class Logger:
         self.backends = default_backends(self.path, width=width) if backends is None \
             else list(backends)
 
-    def add_backend(self, backend):
+    def add_backend(self, backend: Backend) -> None:
         """Attaches an additional backend sink."""
         self.backends.append(backend)
 
-    def store(self, key, value, stats=False):
+    def store(self, key: str, value: Any, stats: bool = False) -> None:
         """Buffers a metric value for the current epoch."""
         if key not in self.epoch_dict:
             self.epoch_dict[key] = [value]
@@ -353,7 +373,7 @@ class Logger:
         else:
             self.epoch_dict[key].append(value)
 
-    def dump(self, step=None):
+    def dump(self, step: int | None = None) -> None:
         """Aggregates buffered epoch metrics and dispatches them to backends."""
         keys = list(self.epoch_dict.keys())
         for key in keys:
@@ -388,7 +408,7 @@ class Logger:
         self.last_epoch_progress = None
         self.last_epoch_time = time.time()
 
-    def close(self):
+    def close(self) -> None:
         """Flushes and closes all registered backends."""
         for backend in self.backends:
             try:
@@ -397,8 +417,13 @@ class Logger:
                 error(f"Backend {type(backend).__name__} failed to close: {exc}")
 
     def show_progress(
-        self, steps, num_epoch_steps, num_steps, color="white", on_color="on_blue"
-    ):
+        self,
+        steps: int,
+        num_epoch_steps: int,
+        num_steps: int,
+        color: str = "white",
+        on_color: str = "on_blue",
+    ) -> None:
         """Renders an inline progress bar for the current epoch and total steps."""
         epoch_steps = (steps - 1) % num_epoch_steps + 1
         epoch_progress = int(self.width * epoch_steps / num_epoch_steps)
@@ -423,14 +448,14 @@ class Logger:
             self.last_epoch_progress = epoch_progress
 
 
-def initialize(*args, **kwargs):
+def initialize(*args: Any, **kwargs: Any) -> Logger:
     """Initializes the global Logger instance."""
     global current_logger
     current_logger = Logger(*args, **kwargs)
     return current_logger
 
 
-def get_current_logger():
+def get_current_logger() -> Logger:
     """Retrieves or creates the global Logger instance."""
     global current_logger
     if current_logger is None:
@@ -438,31 +463,31 @@ def get_current_logger():
     return current_logger
 
 
-def store(*args, **kwargs):
+def store(*args: Any, **kwargs: Any) -> None:
     """Stores a metric in the global Logger."""
     logger = get_current_logger()
     return logger.store(*args, **kwargs)
 
 
-def dump(*args, **kwargs):
+def dump(*args: Any, **kwargs: Any) -> None:
     """Dumps buffered metrics from the global Logger."""
     logger = get_current_logger()
     return logger.dump(*args, **kwargs)
 
 
-def show_progress(*args, **kwargs):
+def show_progress(*args: Any, **kwargs: Any) -> None:
     """Renders progress on the global Logger."""
     logger = get_current_logger()
     return logger.show_progress(*args, **kwargs)
 
 
-def close(*args, **kwargs):
+def close(*args: Any, **kwargs: Any) -> None:
     """Closes all backends on the global Logger."""
     logger = get_current_logger()
     return logger.close(*args, **kwargs)
 
 
-def get_path():
+def get_path() -> str:
     """Retrieves the active run directory path from the global Logger."""
     logger = get_current_logger()
     return logger.path

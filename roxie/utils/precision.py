@@ -4,6 +4,7 @@ import os
 
 import jax.numpy as jnp
 import numpy as np
+from jax.typing import ArrayLike, DTypeLike
 
 FLOAT = jnp.float32
 NP_FLOAT = np.float32
@@ -14,7 +15,7 @@ ONEDNN_BF16_FLAGS = (
 )
 
 
-def matmul_dtype() -> jnp.dtype:
+def matmul_dtype() -> DTypeLike:
     """Determines the floating-point precision for hidden linear layer matmuls.
 
     Reads `ROXIE_MATMUL_DTYPE` from the environment. Returns `jnp.bfloat16` 
@@ -38,7 +39,7 @@ def linear_kwargs() -> dict:
     return {"dtype": matmul_dtype(), "param_dtype": FLOAT}
 
 
-def as_float(x) -> jnp.ndarray:
+def as_float(x: ArrayLike) -> jnp.ndarray:
     """Casts input array to the primary learner precision (`FLOAT`).
 
     Args:

@@ -34,14 +34,14 @@ class PixelEncoder(nnx.Module):
 
     def __init__(
         self,
-        pixel_shape: Sequence[int],
+        pixel_shape: Optional[Sequence[int]],
         channels: Sequence[int],
         kernel_sizes: Sequence[int],
         strides: Sequence[int],
         latent_dim: int,
         *,
         rngs: nnx.Rngs,
-    ):
+    ) -> None:
         if pixel_shape is None:
             raise ValueError(
                 "a `vision` block was configured, but the env publishes no "
@@ -114,7 +114,11 @@ class PixelEncoder(nnx.Module):
 
 
 def vision_encoder(
-    vision: Optional[Mapping], in_features: int, columns=None, *, rngs: nnx.Rngs
+    vision: Optional[Mapping],
+    in_features: int,
+    columns: Optional[Sequence[Sequence[int]]] = None,
+    *,
+    rngs: nnx.Rngs,
 ) -> tuple[Optional[PixelEncoder], int]:
     """Builds a network's encoder from its `vision` block.
 

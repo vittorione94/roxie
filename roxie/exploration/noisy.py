@@ -1,6 +1,7 @@
 """Exploration noise modules for action and parameter space perturbation."""
 
 import abc
+from collections.abc import Sequence
 from typing import Optional
 
 import jax
@@ -16,10 +17,10 @@ class NoiseModule(nnx.Module):
 
     def __init__(
         self,
-        action_shape: tuple,
+        action_shape: Sequence[int],
         initial_noise_scale: float = 0.1,
         decay_schedule: Optional[DecaySchedule] = None,
-    ):
+    ) -> None:
         self.action_shape = action_shape
         self.initial_noise_scale = initial_noise_scale
         self.decay_schedule = decay_schedule or ConstantSchedule()
@@ -32,13 +33,13 @@ class NoiseModule(nnx.Module):
         """Samples unscaled noise for the current step."""
         pass
 
-    def get_current_scale(self) -> float:
+    def get_current_scale(self) -> jnp.ndarray:
         """Computes the active noise scale based on the decay schedule."""
         return self.decay_schedule(
             self.initial_noise_scale, self.step_count.get_value()
         )
 
-    def reset_noise(self):
+    def reset_noise(self) -> None:
         """Resets internal state buffers on episode boundaries."""
         pass
 
@@ -85,14 +86,14 @@ class OrnsteinUhlenbeckNoise(NoiseModule):
 
     def __init__(
         self,
-        action_shape: tuple,
+        action_shape: Sequence[int],
         initial_noise_scale: float = 0.1,
         decay_schedule: Optional[DecaySchedule] = None,
         theta: float = 0.15,
         dt: float = 1.0,
         clip: float = 2.0,
         mu: float = 0.0,
-    ):
+    ) -> None:
         super().__init__(action_shape, initial_noise_scale, decay_schedule)
         self.theta = theta
         self.dt = dt
@@ -119,7 +120,7 @@ class OrnsteinUhlenbeckNoise(NoiseModule):
 
         return new_noise
 
-    def reset_noise(self):
+    def reset_noise(self) -> None:
         """Resets the noise state to zero."""
         self.noise_state.set_value(jnp.zeros(self.action_shape, dtype=FLOAT))
 
@@ -146,7 +147,7 @@ class ParameterNoise(nnx.Module):
         desired_action_stddev: float = 0.1,
         adaptation_coefficient: float = 1.01,
         decay_schedule: Optional[DecaySchedule] = None,
-    ):
+    ) -> None:
         self.initial_stddev = initial_stddev
         self.desired_action_stddev = desired_action_stddev
         self.adaptation_coefficient = adaptation_coefficient
@@ -169,7 +170,7 @@ class ParameterNoise(nnx.Module):
 
         params = nnx.state(perturbed_model, nnx.Param)
 
-        def add_param_noise(param, key):
+        def add_param_noise(param: jnp.ndarray, key: jax.Array) -> jnp.ndarray:
             noise = jax.random.normal(
                 key, param.shape, dtype=param.dtype
             ) * current_scale
@@ -183,7 +184,7 @@ class ParameterNoise(nnx.Module):
 
         return perturbed_model
 
-    def adapt_noise(self, action_distance: float):
+    def adapt_noise(self, action_distance: float) -> None:
         """Adapts parameter standard deviation based on measured action distance."""
         if action_distance > self.desired_action_stddev:
             self.current_stddev.set_value(
@@ -212,13 +213,13 @@ class AdaptiveNoise(NoiseModule):
 
     def __init__(
         self,
-        action_shape: tuple,
+        action_shape: Sequence[int],
         initial_noise_scale: float = 0.1,
         decay_schedule: Optional[DecaySchedule] = None,
         adaptation_rate: float = 0.01,
         target_variance: float = 0.1,
         window_size: int = 100,
-    ):
+    ) -> None:
         super().__init__(action_shape, initial_noise_scale, decay_schedule)
         self.adaptation_rate = adaptation_rate
         self.target_variance = target_variance
@@ -232,7 +233,7 @@ class AdaptiveNoise(NoiseModule):
 
         self.adaptive_scale = nnx.Variable(1.0)
 
-    def update_action_history(self, actions: jnp.ndarray):
+    def update_action_history(self, actions: jnp.ndarray) -> None:
         """Appends recent actions to the rolling history buffer."""
         idx = self.buffer_index.get_value() % self.window_size
         self.action_buffer.set_value(
@@ -243,7 +244,7 @@ class AdaptiveNoise(NoiseModule):
         if self.buffer_index.get_value() >= self.window_size:
             self.buffer_full.set_value(True)
 
-    def compute_action_variance(self) -> float:
+    def compute_action_variance(self) -> float | jnp.ndarray:
         """Calculates variance across recent action history."""
         if not self.buffer_full.get_value():
             return self.target_variance
@@ -251,7 +252,7 @@ class AdaptiveNoise(NoiseModule):
         actions = self.action_buffer.get_value()
         return jnp.var(actions)
 
-    def adapt_scale(self):
+    def adapt_scale(self) -> None:
         """Adjusts adaptive multiplier to match target action variance."""
         current_variance = self.compute_action_variance()
 

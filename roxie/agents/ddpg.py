@@ -1,12 +1,13 @@
 """Deep Deterministic Policy Gradient (DDPG) agent."""
 
 import functools
-from typing import Any
+from collections.abc import Callable, Sequence
 
 import hydra
 import jax
 import jax.numpy as jnp
 from flax import nnx
+from omegaconf import DictConfig
 
 from roxie.agents.agent import Agent, LearningOutput, TrainState
 from roxie.agents.hyperparams import DDPGHyperparams, build_hyperparams
@@ -23,6 +24,7 @@ from roxie.losses.actor_losses import ddpg_actor_loss_fn
 from roxie.losses.critic_losses import ddpg_critic_loss_fn
 from roxie.models.actors import deterministic_step_fn
 from roxie.utils.math import (
+    ObsStats,
     normalize_obs,
     obs_mean_std,
     scale_to_env,
@@ -34,12 +36,14 @@ def _ddpg_grad_step(
     key: jax.Array,
     *,
     hp: DDPGHyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
     obs_mean: jnp.ndarray,
     obs_std: jnp.ndarray,
-):
+) -> tuple[
+    jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray], dict[str, jnp.ndarray],
+]:
     """Executes a single DDPG gradient step updating actor and critic networks."""
     key, noise_key = jax.random.split(key)
     re_packed_samples = sample_replay(
@@ -93,10 +97,10 @@ def _ddpg_grad_steps(
     key: jax.Array,
     n_steps: int,
     hp: DDPGHyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
-):
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+) -> LearningOutput:
     """Runs one learning pass of DDPG gradient steps via `jax.lax.scan`."""
     obs_mean, obs_std = obs_mean_std(state.obs_stats, hp.obs_norm_eps)
 
@@ -141,16 +145,16 @@ class DDPG(Agent):
         env_action_size: int,
         action_low: jnp.ndarray,
         action_high: jnp.ndarray,
-        actor_config: dict,
-        critic_config: dict,
-        memory_config: dict,
-        noise_config: dict,
+        actor_config: DictConfig,
+        critic_config: DictConfig,
+        memory_config: DictConfig,
+        noise_config: DictConfig,
         *,
-        hyperparams: DDPGHyperparams = None,
-        actor_optimizer_config: dict = None,
-        critic_optimizer_config: dict = None,
-        env_task_counts=None,
-    ):
+        hyperparams: DDPGHyperparams | DictConfig | None = None,
+        actor_optimizer_config: DictConfig | None = None,
+        critic_optimizer_config: DictConfig | None = None,
+        env_task_counts: Sequence[int] | None = None,
+    ) -> None:
         self.hp = build_hyperparams(type(self).hyperparams_cls, hyperparams)
         self._bind_tasks(env_task_counts)
 
@@ -193,14 +197,14 @@ class DDPG(Agent):
     def select_action(
         self,
         observation: jnp.ndarray,
-        key: jax.Array = None,
+        key: jax.Array | None = None,
         evaluate: bool = False,
         *,
-        actor: nnx.Module = None,
-        obs_stats: Any = None,
-        noise_module: nnx.Module = None,
-        critic: nnx.Module = None,
-    ) -> tuple[jnp.ndarray, jnp.ndarray, dict]:
+        actor: nnx.Module | None = None,
+        obs_stats: ObsStats | None = None,
+        noise_module: nnx.Module | None = None,
+        critic: nnx.Module | None = None,
+    ) -> tuple[jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray]]:
         """Selects an action given an observation and applies exploration noise."""
         del critic
         if self.hp.normalize_observations:
@@ -221,7 +225,9 @@ class DDPG(Agent):
             {},
         )
 
-    def _compile_and_run(self, agent_rng: jax.Array, target_steps: int):
+    def _compile_and_run(
+        self, agent_rng: jax.Array, target_steps: int
+    ) -> tuple[int, LearningOutput]:
         """Runs one fused learning pass to update the agent."""
         return target_steps, _ddpg_grad_steps(
             self.state,

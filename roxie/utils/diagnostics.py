@@ -66,7 +66,7 @@ class DiagnosticsTracker:
         rate_key: Optional[str] = "updates_per_env_step",
         max_keys: FrozenSet[str] = DIAGNOSTIC_MAX_KEYS,
         sum_keys: FrozenSet[str] = DIAGNOSTIC_SUM_KEYS,
-    ):
+    ) -> None:
         self.prefix = prefix
         self.rate_key = rate_key
         self.max_keys = max_keys

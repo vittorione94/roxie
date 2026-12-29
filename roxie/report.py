@@ -34,6 +34,12 @@ from __future__ import annotations
 import argparse
 import sys
 from collections import defaultdict
+from collections.abc import Collection, Iterable, Sequence
+from types import ModuleType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import wandb_workspaces.reports.v2 as wr
 
 # Projects the grid writes to are exactly f"{PROJECT_PREFIX}{task}".
 DEFAULT_PROJECT_PREFIX = "roxie-"
@@ -66,7 +72,7 @@ HOW_TO_READ = (
 )
 
 
-def _import_workspaces():
+def _import_workspaces() -> ModuleType:
     try:
         import wandb_workspaces.reports.v2 as wr
     except ImportError:
@@ -78,7 +84,9 @@ def _import_workspaces():
     return wr
 
 
-def discover(entity, prefix, grid_name, tasks):
+def discover(
+    entity: str | None, prefix: str, grid_name: str, tasks: Iterable[str]
+) -> tuple[dict[str, dict[str, list[str]]], int]:
     """Group the grid's runs into {task: {cell: [agent, ...]}}.
 
     Reading the grid back from W&B rather than from the shell script's own list
@@ -115,13 +123,21 @@ def discover(entity, prefix, grid_name, tasks):
     return grid, found
 
 
-def _ordered(keys, order):
+def _ordered(keys: Collection[str], order: Sequence[str]) -> list[str]:
     """`order` first (those present), then anything else, alphabetically."""
     known = [k for k in order if k in keys]
     return known + sorted(k for k in keys if k not in order)
 
 
-def _runset(wr, entity, task, prefix, grid_name, name, cell=None):
+def _runset(
+    wr: ModuleType,
+    entity: str | None,
+    task: str,
+    prefix: str,
+    grid_name: str,
+    name: str,
+    cell: str | None = None,
+) -> wr.Runset:
     filters = [f'Group = "{grid_name}"']
     if cell:
         filters.append(f'JobType = "{cell}"')
@@ -133,7 +149,7 @@ def _runset(wr, entity, task, prefix, grid_name, name, cell=None):
     )
 
 
-def _task_panels(wr):
+def _task_panels(wr: ModuleType) -> list[wr.LinePlot]:
     """The two panels every task gets, side by side.
 
     Deliberately two and not four. Score-vs-steps ranks the
@@ -158,7 +174,16 @@ def _task_panels(wr):
     ]
 
 
-def build(wr, grid, entity, prefix, grid_name, report_project, title, description):
+def build(
+    wr: ModuleType,
+    grid: dict[str, dict[str, list[str]]],
+    entity: str | None,
+    prefix: str,
+    grid_name: str,
+    report_project: str,
+    title: str,
+    description: str,
+) -> wr.Report:
     blocks = [
         wr.H1("What this is"),
         wr.P(description),
@@ -203,7 +228,7 @@ def build(wr, grid, entity, prefix, grid_name, report_project, title, descriptio
     )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Build the W&B release report from the benchmark runs."
     )

@@ -4,18 +4,25 @@ import jax
 import jax.numpy as jnp
 import rlax
 
+from roxie.models.actors import DeterministicActor, StochasticActor
+from roxie.models.critics import (
+    DistributionalQCritic,
+    QCritic,
+    TwinCritic,
+    VCritic,
+)
 from roxie.utils.math import scale_to_env
 
 
 def _smoothed_target_actions(
-    target_actor_model,
-    next_obs,
-    noise_key,
-    target_policy_noise,
-    target_noise_clip,
-    action_low,
-    action_high,
-):
+    target_actor_model: DeterministicActor,
+    next_obs: jnp.ndarray,
+    noise_key: jax.Array,
+    target_policy_noise: float,
+    target_noise_clip: float,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Computes target actions with target policy smoothing noise in environment scale.
 
     Args:
@@ -45,12 +52,17 @@ def _smoothed_target_actions(
     return scale_to_env(next_actions, action_low, action_high), smooth_clip_frac
 
 
-def categorical_mean(logits, atoms) -> jnp.ndarray:
+def categorical_mean(logits: jnp.ndarray, atoms: jnp.ndarray) -> jnp.ndarray:
     """Computes the expected value of a categorical distribution over fixed support atoms."""
     return jnp.sum(jax.nn.softmax(logits, axis=-1) * atoms, axis=-1)
 
 
-def value_aux(q_buffer, target_q, td_error, **extra) -> dict:
+def value_aux(
+    q_buffer: jnp.ndarray,
+    target_q: jnp.ndarray,
+    td_error: jnp.ndarray,
+    **extra: jnp.ndarray,
+) -> dict[str, jnp.ndarray]:
     """Computes standard value-health diagnostic metrics across critic losses."""
     return {
         "q_buffer": jnp.mean(q_buffer),
@@ -60,7 +72,9 @@ def value_aux(q_buffer, target_q, td_error, **extra) -> dict:
     }
 
 
-def action_rail_frac(actions, action_low, action_high) -> jnp.ndarray:
+def action_rail_frac(
+    actions: jnp.ndarray, action_low: jnp.ndarray, action_high: jnp.ndarray
+) -> jnp.ndarray:
     """Calculates the fraction of actions sitting at the environment boundary limits."""
     tol = 1e-3 * (action_high - action_low)
     at_rail = (actions <= action_low + tol) | (actions >= action_high - tol)
@@ -68,16 +82,16 @@ def action_rail_frac(actions, action_low, action_high) -> jnp.ndarray:
 
 
 def ddpg_critic_loss_fn(
-    critic_model,
-    target_actor_model,
-    target_critic_model,
-    samples,
-    noise_key,
-    target_policy_noise,
-    target_noise_clip,
-    action_low,
-    action_high,
-):
+    critic_model: QCritic,
+    target_actor_model: DeterministicActor,
+    target_critic_model: QCritic,
+    samples: dict[str, jnp.ndarray | None],
+    noise_key: jax.Array,
+    target_policy_noise: float,
+    target_noise_clip: float,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the mean squared error critic loss for DDPG."""
     obs = samples["observations"]
     next_obs = samples["next_observations"]
@@ -106,23 +120,25 @@ def ddpg_critic_loss_fn(
     return critic_loss, aux
 
 
-def soft_clipped_double_q(q1, q2, weight):
+def soft_clipped_double_q(
+    q1: jnp.ndarray, q2: jnp.ndarray, weight: float
+) -> jnp.ndarray:
     """Blends a twin bootstrap between `min` (weight 1.0) and `max` (weight 0.0)."""
     return weight * jnp.minimum(q1, q2) + (1.0 - weight) * jnp.maximum(q1, q2)
 
 
 def td3_critic_loss_fn(
-    twin_critic,
-    target_actor_model,
-    target_twin_critic,
-    samples,
-    noise_key,
-    target_policy_noise,
-    target_noise_clip,
-    action_low,
-    action_high,
-    twin_q_weight,
-):
+    twin_critic: TwinCritic,
+    target_actor_model: DeterministicActor,
+    target_twin_critic: TwinCritic,
+    samples: dict[str, jnp.ndarray | None],
+    noise_key: jax.Array,
+    target_policy_noise: float,
+    target_noise_clip: float,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+    twin_q_weight: float,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the twin critic MSE loss with clipped double-Q target evaluation for TD3."""
     obs = samples["observations"]
     next_obs = samples["next_observations"]
@@ -157,16 +173,16 @@ def td3_critic_loss_fn(
 
 
 def d4pg_critic_loss_fn(
-    critic_model,
-    target_actor_model,
-    target_critic_model,
-    samples,
-    noise_key,
-    target_policy_noise,
-    target_noise_clip,
-    action_low,
-    action_high,
-):
+    critic_model: DistributionalQCritic,
+    target_actor_model: DeterministicActor,
+    target_critic_model: DistributionalQCritic,
+    samples: dict[str, jnp.ndarray | None],
+    noise_key: jax.Array,
+    target_policy_noise: float,
+    target_noise_clip: float,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the categorical distributional temporal-difference loss for D4PG."""
     obs = samples["observations"]
     next_obs = samples["next_observations"]
@@ -199,7 +215,12 @@ def d4pg_critic_loss_fn(
     return jnp.mean(losses), aux
 
 
-def wasserstein_blend_logits(logits_lo, logits_hi, weight, atoms):
+def wasserstein_blend_logits(
+    logits_lo: jnp.ndarray,
+    logits_hi: jnp.ndarray,
+    weight: float,
+    atoms: jnp.ndarray,
+) -> jnp.ndarray:
     """Blends two categorical value distributions along their quantile functions.
 
     Mixing the densities instead would add a second mode and inflate the spread,
@@ -217,7 +238,7 @@ def wasserstein_blend_logits(logits_lo, logits_hi, weight, atoms):
     n = atoms.shape[0]
     levels = (jnp.arange(n, dtype=atoms.dtype) + 0.5) / n
 
-    def quantiles(logits):
+    def quantiles(logits: jnp.ndarray) -> jnp.ndarray:
         cdf = jnp.cumsum(jax.nn.softmax(logits, axis=-1), axis=-1)
         idx = jnp.sum(
             (cdf[..., None, :] < levels[:, None]).astype(jnp.int32), axis=-1
@@ -245,17 +266,17 @@ def wasserstein_blend_logits(logits_lo, logits_hi, weight, atoms):
 
 
 def td4_critic_loss_fn(
-    twin_critic,
-    target_actor_model,
-    target_twin_critic,
-    samples,
-    noise_key,
-    target_policy_noise,
-    target_noise_clip,
-    action_low,
-    action_high,
-    twin_q_weight,
-):
+    twin_critic: TwinCritic,
+    target_actor_model: DeterministicActor,
+    target_twin_critic: TwinCritic,
+    samples: dict[str, jnp.ndarray | None],
+    noise_key: jax.Array,
+    target_policy_noise: float,
+    target_noise_clip: float,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+    twin_q_weight: float,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the categorical distributional loss for twin critics with double-Q targets."""
     atoms = twin_critic.critic1.atoms
     obs = samples["observations"]
@@ -309,25 +330,25 @@ def td4_critic_loss_fn(
 
 
 def ppo_critic_loss_fn(
-    critic_model,
-    observations,
-    returns,
-):
+    critic_model: VCritic,
+    observations: jnp.ndarray,
+    returns: jnp.ndarray,
+) -> jnp.ndarray:
     """Computes the state-value MSE critic loss for PPO."""
     v_t = critic_model(observations)[..., 0]
     return 0.5 * jnp.mean((v_t - returns) ** 2)
 
 
 def mpo_critic_loss_fn(
-    critic_model,
-    target_actor_model,
-    target_critic_model,
-    samples,
-    key,
-    num_action_samples,
-    action_low,
-    action_high,
-):
+    critic_model: QCritic,
+    target_actor_model: StochasticActor,
+    target_critic_model: QCritic,
+    samples: dict[str, jnp.ndarray | None],
+    key: jax.Array,
+    num_action_samples: int,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the MPO state-action value loss averaged over action samples."""
     obs = samples["observations"]
     next_obs = samples["next_observations"]
@@ -357,16 +378,16 @@ def mpo_critic_loss_fn(
 
 
 def sac_critic_loss_fn(
-    twin_critic,
-    actor_model,
-    target_twin_critic,
-    samples,
-    alpha,
-    key,
-    action_low,
-    action_high,
-    twin_q_weight,
-):
+    twin_critic: TwinCritic,
+    actor_model: StochasticActor,
+    target_twin_critic: TwinCritic,
+    samples: dict[str, jnp.ndarray | None],
+    alpha: jnp.ndarray,
+    key: jax.Array,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+    twin_q_weight: float,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the Soft Actor-Critic twin value loss with entropy-augmented targets."""
     obs = samples["observations"]
     next_obs = samples["next_observations"]

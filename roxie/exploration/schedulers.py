@@ -16,7 +16,9 @@ class DecaySchedule(abc.ABC):
     """
 
     @abc.abstractmethod
-    def __call__(self, initial_value: float, step: int) -> float:
+    def __call__(
+        self, initial_value: float, step: int | jnp.ndarray
+    ) -> jnp.ndarray:
         """Compute the decayed value at the given step."""
         pass
 
@@ -24,11 +26,13 @@ class DecaySchedule(abc.ABC):
 class LinearDecay(DecaySchedule):
     """Linear decay schedule."""
 
-    def __init__(self, decay_steps: int, final_value: float = 0.0):
+    def __init__(self, decay_steps: int, final_value: float = 0.0) -> None:
         self.decay_steps = decay_steps
         self.final_value = final_value
 
-    def __call__(self, initial_value: float, step: int) -> float:
+    def __call__(
+        self, initial_value: float, step: int | jnp.ndarray
+    ) -> jnp.ndarray:
         decay_fraction = step / self.decay_steps
         decayed_value = (
             initial_value - (initial_value - self.final_value) * decay_fraction
@@ -46,12 +50,16 @@ class LinearDecay(DecaySchedule):
 class ExponentialDecay(DecaySchedule):
     """Exponential decay schedule."""
 
-    def __init__(self, decay_rate: float, decay_steps: int, min_value: float = 0.01):
+    def __init__(
+        self, decay_rate: float, decay_steps: int, min_value: float = 0.01
+    ) -> None:
         self.decay_rate = decay_rate
         self.decay_steps = decay_steps
         self.min_value = min_value
 
-    def __call__(self, initial_value: float, step: int) -> float:
+    def __call__(
+        self, initial_value: float, step: int | jnp.ndarray
+    ) -> jnp.ndarray:
         decayed = initial_value * (self.decay_rate ** (step / self.decay_steps))
         return jnp.maximum(decayed, self.min_value).astype(FLOAT)
 
@@ -59,5 +67,7 @@ class ExponentialDecay(DecaySchedule):
 class ConstantSchedule(DecaySchedule):
     """Constant schedule (no decay)."""
 
-    def __call__(self, initial_value: float, step: int) -> float:
+    def __call__(
+        self, initial_value: float, step: int | jnp.ndarray
+    ) -> jnp.ndarray:
         return jnp.asarray(initial_value, dtype=FLOAT)
