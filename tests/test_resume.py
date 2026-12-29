@@ -272,20 +272,25 @@ def test_the_restored_buffer_is_still_a_flashbax_state(saved):
     harness.drive(restored, 2, jax.random.PRNGKey(13))
 
 
-def test_a_buffer_from_a_different_env_count_is_refused(saved):
-    """Resuming with a changed `parallel_envs` must not splice a mis-shaped
-    buffer into the agent; it falls back to refilling."""
-    _agent, root = saved
+def _td3(num_envs, noise):
+    """The harness's TD3 for another env count or exploration noise."""
     cfg = harness.agent_config("td3")
-    cfg.memory_config.add_batch_size = ENVS * 2
-    wider = build_agent(
+    cfg.memory_config.add_batch_size = num_envs
+    return build_agent(
         cfg,
         env_obs_size=OBS,
         env_action_size=ACT,
         action_low=-jnp.ones(ACT, dtype=jnp.float32),
         action_high=jnp.ones(ACT, dtype=jnp.float32),
-        noise_config=OmegaConf.load(harness.CONFIGS / "noise" / "gaussian.yaml"),
+        noise_config=OmegaConf.load(harness.CONFIGS / "noise" / f"{noise}.yaml"),
     )
+
+
+def test_a_buffer_from_a_different_env_count_is_refused(saved):
+    """Resuming with a changed `parallel_envs` must not splice a mis-shaped
+    buffer into the agent; it falls back to refilling."""
+    _agent, root = saved
+    wider = _td3(ENVS * 2, "gaussian")
     before = _leaves(wider.state.actor)
     metadata = wider.restore(root / "with_buffer")
 
@@ -311,6 +316,23 @@ def test_exploration_schedule_does_not_restart(saved):
     restored.restore(root / "1024")
     assert int(restored.noise_module.step_count.get_value()) == count
     assert float(restored.noise_module.get_current_scale()) == pytest.approx(scale)
+
+
+def test_ou_noise_keeps_one_row_per_env(tmp_path):
+    """The compiled rollout carries the noise state, so acting must not change
+    its shape, and a resume must size it for the envs it now has."""
+    agent = _td3(ENVS, "ou")
+    noise = agent.noise_module
+    assert noise.noise_state.get_value().shape == (ENVS, ACT)
+    agent.select_action(jnp.ones((ENVS, OBS), jnp.float32), jax.random.PRNGKey(0))
+    assert noise.noise_state.get_value().shape == (ENVS, ACT)
+    assert jnp.all(noise.noise_state.get_value() != 0)
+    _save(agent, tmp_path / "ou")
+
+    wider = _td3(ENVS * 2, "ou")
+    wider.restore(tmp_path / "ou")
+    assert wider.noise_module.noise_state.get_value().shape == (ENVS * 2, ACT)
+    assert int(wider.noise_module.step_count.get_value()) == ENVS
 
 
 def test_stateless_agent_restores_metadata_only(saved):

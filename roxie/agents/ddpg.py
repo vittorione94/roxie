@@ -2,6 +2,8 @@
 
 import functools
 from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
 
 import hydra
 import jax
@@ -172,7 +174,8 @@ class DDPG(Agent):
         buffer_state = self.replay.init()
 
         self.noise_module = hydra.utils.instantiate(
-            noise_config, action_shape=(env_action_size,)
+            noise_config,
+            action_shape=(int(memory_config.add_batch_size), env_action_size),
         )
 
         self._init_train_state(
@@ -193,6 +196,14 @@ class DDPG(Agent):
     def _checkpoint_modules(self) -> dict:
         """Returns extra stateful modules outside `TrainState` to checkpoint."""
         return {"noise_module": self.noise_module}
+
+    def restore(self, path: str | Path) -> dict[str, Any]:
+        """Loads a checkpoint and starts the noise afresh, as the episodes do."""
+        metadata = super().restore(path)
+        # The saved noise has one row per env of the run that wrote it, and
+        # this run may have another number of envs.
+        self.noise_module.reset_noise()
+        return metadata
 
     def select_action(
         self,
