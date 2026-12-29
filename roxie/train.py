@@ -27,6 +27,7 @@ from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 
 from roxie.agents.hyperparams import OffPolicyHyperparams
+from roxie.agents.teacher import load_teacher
 from roxie.agents.utils import build_agent
 from roxie.environment.functional import space_size
 from roxie.environment.loader import (
@@ -146,6 +147,12 @@ def main(cfg: DictConfig):
         agent_kwargs["env_task_counts"] = tuple(task_counts)
 
     agent = build_agent(cfg.agent, **agent_kwargs)
+    if cfg.get("teacher", None):
+        teacher = load_teacher(
+            cfg.teacher.checkpoint, action_low, action_high,
+            pixel_shape=getattr(env, "pixel_shape", None),
+        )
+        agent.set_teacher(teacher, instantiate(cfg.teacher.rl_weight))
 
     curriculum = None
     if cfg.get("curriculum", None):

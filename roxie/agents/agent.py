@@ -15,19 +15,11 @@ import numpy as np
 from flax import nnx, struct
 
 from roxie.agents.hyperparams import OffPolicyHyperparams
-from roxie.agents.utils import make_optimizer, serialize_bound
-from roxie.models.actors import deterministic_action
+from roxie.agents.utils import greedy_action, make_optimizer, serialize_bound
 from roxie.utils.checkpoint import AgentCheckpointer
 from roxie.utils.diagnostics import DiagnosticsTracker
 from roxie.utils.precision import FLOAT
-from roxie.utils.math import (
-    finite_or_zero,
-    init_obs_stats,
-    normalize_obs,
-    obs_mean_std,
-    scale_to_env,
-    update_obs_stats,
-)
+from roxie.utils.math import init_obs_stats, scale_to_env, update_obs_stats
 
 
 class TrainState(nnx.Module):
@@ -42,6 +34,10 @@ class TrainState(nnx.Module):
     buffer_state: Any = nnx.data()
     obs_stats: Any = nnx.data()
     task_weights: Any = nnx.data()
+    # Set together by `Agent.set_teacher`. Traced, so the weight can follow a
+    # schedule without a recompile.
+    teacher: Optional[nnx.Module] = nnx.data()
+    rl_weight: Any = nnx.data()
 
     def __init__(
         self,
@@ -68,6 +64,13 @@ class TrainState(nnx.Module):
         self.obs_stats = obs_stats
         # Traced, so a curriculum can change it without a recompile.
         self.task_weights = task_weights
+        self.teacher = None
+        self.rl_weight = None
+
+    @property
+    def imitation_keys(self) -> tuple[str, ...]:
+        """The diagnostics a teacher adds to the actor's own."""
+        return () if self.teacher is None else ("imitation_loss",)
 
 
 @struct.dataclass
@@ -105,6 +108,8 @@ class Agent(abc.ABC):
     # Worlds per task in one-hot order, and each world's task; None if one task.
     task_counts = None
     task_ids = None
+    # `TrainState.rl_weight` by env steps; None without a teacher.
+    rl_weight_schedule = None
 
     # Highest update boundary already served; see `due_for_update`.
     _last_update_boundary = -1
@@ -152,6 +157,13 @@ class Agent(abc.ABC):
         target_steps = (
             self.hp.learning_steps if n_steps is None else int(n_steps)
         )
+        if self.rl_weight_schedule is not None:
+            # The update boundary, since a checkpoint restores it. A float: env
+            # steps outgrow the int32 optax would count them in.
+            steps = float(max(self._last_update_boundary, 0))
+            self.state.rl_weight = jnp.asarray(
+                self.rl_weight_schedule(steps), dtype=FLOAT
+            )
         steps_taken, output = self._compile_and_run(agent_rng, target_steps)
 
         self.state = output.state
@@ -202,6 +214,30 @@ class Agent(abc.ABC):
             np.arange(len(self.task_counts)), self.task_counts
         )
 
+    def set_teacher(self, teacher, rl_weight_schedule) -> None:
+        """Makes this agent the student of `teacher`.
+
+        Its own policy keeps acting, the teacher labels every state it visits,
+        and its actor trains on `imitate_teacher`'s blend. The critic's loss
+        stays as it is. Call before anything is stored: the replay is allocated
+        anew, with room for the labels.
+
+        Args:
+            teacher: the `Teacher` to imitate.
+            rl_weight_schedule: env steps to the weight in [0, 1] of the
+              agent's own actor loss, such as an optax schedule.
+        """
+        prototype = self.replay.prototype
+        self.replay.prototype = prototype.replace(
+            teacher_action=jnp.zeros_like(prototype.action)
+        )
+        # Freed first, so that two replays are never held at once.
+        self.state.buffer_state = None
+        self.state.buffer_state = self.replay.init()
+        self.state.teacher = teacher
+        self.state.rl_weight = jnp.asarray(rl_weight_schedule(0.0), dtype=FLOAT)
+        self.rl_weight_schedule = rl_weight_schedule
+
     def set_task_weights(self, weights) -> None:
         """Weights the replay's draws by task from the next learning pass on.
 
@@ -250,15 +286,7 @@ class Agent(abc.ABC):
         compiled program in which this agent is a constant. Not
         `select_action(evaluate=True)`, which carries the noise module.
         """
-        if self.hp.normalize_observations:
-            mean, std = obs_mean_std(obs_stats, self.hp.obs_norm_eps)
-            observation = normalize_obs(
-                observation, mean, std, self.hp.obs_norm_clip,
-            )
-        # Own NaN scrub: `clip` would pass a NaN straight to the physics.
-        action = jnp.clip(
-            finite_or_zero(deterministic_action(actor(observation))), -1.0, 1.0
-        )
+        action = greedy_action(actor, observation, obs_stats, self.hp)
         return scale_to_env(action, self.action_low, self.action_high)
 
     def buffer_transitions(self, transition, next_obs, *, state=None,

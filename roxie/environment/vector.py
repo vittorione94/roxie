@@ -169,6 +169,13 @@ class JaxVectorEnv:
             return stepped, timestep
         return self._autoreset(stepped, done, reset_pool, pool_key), timestep
 
+    def teacher_observation(self, state: VecState, key, params=None):
+        """What a teacher policy sees of every world's current state."""
+        keys = jax.random.split(key, self.num_envs)
+        return jax.vmap(self.func_env.teacher_observation, in_axes=(0, 0, None))(
+            state.env_state, keys, params,
+        )
+
     def _autoreset(self, stepped: VecState, done, reset_pool: VecState, key):
         """Replaces done worlds with randomly gathered starts from the pool."""
         pool_size = reset_pool.obs.shape[0]

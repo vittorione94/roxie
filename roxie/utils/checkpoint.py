@@ -154,6 +154,8 @@ class AgentCheckpointer:
         saved_buffer = getattr(agent.state, "buffer_state", None)
         if not include_buffer:
             agent.state.buffer_state = None
+        # Frozen, with a checkpoint of its own.
+        teacher, agent.state.teacher = agent.state.teacher, None
         try:
             return {
                 "format_version": 1,
@@ -168,6 +170,7 @@ class AgentCheckpointer:
             }
         finally:
             agent.state.buffer_state = saved_buffer
+            agent.state.teacher = teacher
 
     @classmethod
     def build(
@@ -231,11 +234,11 @@ class AgentCheckpointer:
 
         for name in self.MODULE_SLOTS:
             if getattr(agent.state, name, None) is not None:
-                self._restore_module(agent.state, name, ckpt_state)
+                self.restore_module(agent.state, name, ckpt_state)
 
         extra_ckpt = loaded.get("extra_state") or {}
         for name in agent._checkpoint_modules():
-            self._restore_module(agent, name, extra_ckpt)
+            self.restore_module(agent, name, extra_ckpt)
 
         self._restore_obs_stats(ckpt_state)
 
@@ -253,7 +256,7 @@ class AgentCheckpointer:
         return metadata
 
     @staticmethod
-    def _restore_module(owner, name: str, source: Dict[str, Any]) -> None:
+    def restore_module(owner, name: str, source: Dict[str, Any]) -> None:
         """Merges a single checkpointed parameter subtree into a live NNX module."""
         if name not in source:
             print(f"Info: '{name}' not in checkpoint; keeping live {name}.")

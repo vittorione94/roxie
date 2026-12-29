@@ -22,6 +22,7 @@ A few keys under `env:` are *not* builder arguments, because roxie consumes them
 - [`roxie/configs/env/`](../roxie/configs/env/) — one file per env builder (`playground`, and `multitask`, which composes several tasks): a complete `env:` block, pulled into a launchable's `defaults:` as `- /env: playground`. The leading `/` is required from a launchable in a subdirectory of `experiments/`, exactly as for `/agent:`.
 - [`roxie/configs/curriculum/`](../roxie/configs/curriculum/) — task curricula for a multi-task env (`learning_progress`, `weighted`), pulled in as `curriculum=` ([training.md](training.md#several-tasks)).
 - [`roxie/configs/noise/`](../roxie/configs/noise/) — exploration noise modules (`ou`, `gaussian`, `adaptive`). Agents that explore from their own policy (SAC, MPO, PPO) take **no** noise group; adding one is a launch-time error.
+- [`roxie/configs/teacher/`](../roxie/configs/teacher/) — imitation of another run's policy (`dagger`), for any learning agent ([training.md](training.md#from-a-teacher)).
 - [`roxie/configs/vision/`](../roxie/configs/vision/) — the pixel encoder every network puts in front of its MLP (`cnn`). See [Vision](#vision).
 - [`experiments/<env>/`](../experiments/) — launchable experiments. `--config-name` includes the folder.
 - [`experiments/release/`](../experiments/release/) — the release benchmark, single-task and multi-task, carrying its own groups: `agent/`, `backend/`, `bench/` and `noise/`.

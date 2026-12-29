@@ -23,6 +23,7 @@ class MyEnv(FuncEnv):
     def reward(self, state, action, next_state, rng, params=None) -> Array: ...
     def terminal(self, state, rng, params=None) -> Array: ...
     def truncal(self, state, rng, params=None) -> Array:      # optional
+    def teacher_observation(self, state, rng, params=None) -> Array:  # optional
     def transition_info(self, state, action, next_state, params=None) -> dict:
 ```
 
@@ -38,6 +39,8 @@ class MyEnv(FuncEnv):
 
 The driver only carries the value: it takes one from `init_params`, passes it to every call, threads it through `observe_params` inside the jitted step, and refreshes it at the epoch boundary — then rebuilds the auto-reset pool from the refreshed value. `observe_params` is handed the batched `transition_info` dict and `terminated` (failure only, done *minus* truncation). `epoch_refresh` is the one call outside a trace, so it may mutate the env; if that leaves in-progress episodes referring to something that no longer exists, it returns `invalidated=True` and the driver resets the live envs. All three default to no-ops. A batched pool ([below](#bringing-an-already-batched-env)) has no `params` to thread and instead owns its state outright, exposing a single `epoch_refresh()`.
 
+**`teacher_observation` is what a teacher sees**, for a run that [learns from one](training.md#from-a-teacher). It must return the `observation` of the env the teacher trained in, so a student env is usually the teacher's env with the old `observation` renamed and a narrower one in its place. It takes the same arguments and defaults to `observation`. Actions must mean the same in both envs.
+
 **Per-step metrics ride in `transition_info` under `"metrics"`.** The trainer means them over an epoch and logs them as `train/<key>`.
 
 ### Adapting a monolithic-step env
@@ -49,6 +52,7 @@ Playground tasks compute physics, observation, reward and termination in a singl
 ```python
 reset(key, params=None, num_envs=None)          -> (VecState, Timestep)
 step(state, action, key, reset_pool, params)    -> (VecState, Timestep)
+teacher_observation(state, key, params=None)    -> Array   # only to learn from a teacher
 ```
 
 `Timestep` is Gymnasium's `(obs, reward, terminated, truncated, info)` and unpacks as such. It holds the **pre-auto-reset** values — the true next observation, which is what the replay buffer must store — while the returned `VecState.obs` is the **post-auto-reset** observation the next action is selected from. Conflating the two stores the reset observation as the terminal transition's `next_obs`.

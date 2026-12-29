@@ -11,6 +11,7 @@ from roxie.agents.agent import LearningOutput, TrainState
 from roxie.agents.hyperparams import TD3Hyperparams
 from roxie.agents.utils import (
     fused_grad_steps,
+    imitate_teacher,
     reduce_diagnostics,
     sample_replay,
     soft_update,
@@ -65,6 +66,10 @@ def _td3_grad_step(
             action_high,
             hp.pre_activation_coef,
         )
+        actor_loss, actor_aux, actor_grads = imitate_teacher(
+            state, re_packed_samples["observations"],
+            re_packed_samples["teacher_actions"], actor_loss, actor_aux, actor_grads,
+        )
         state.actor_optimizer.update(state.actor, actor_grads)
 
         soft_update(state.target_actor, state.actor, hp.tau)
@@ -73,7 +78,9 @@ def _td3_grad_step(
 
     def _skip_actor_update(state):
         zero = jnp.array(0.0, dtype=critic_loss.dtype)
-        return zero, skipped_actor_aux(critic_loss.dtype, "pre_act_penalty")
+        return zero, skipped_actor_aux(
+            critic_loss.dtype, "pre_act_penalty", *state.imitation_keys
+        )
 
     actor_loss, actor_aux = nnx.cond(
         update_actor, _actor_update, _skip_actor_update, state

@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import rlax
 
 from roxie.losses.critic_losses import soft_clipped_double_q
+from roxie.models.actors import ClippedNormal, deterministic_action
 from roxie.utils.math import scale_to_env
 
 PRE_ACTIVATION_THRESHOLD = 1.0
@@ -56,6 +57,18 @@ def actor_aux(actions, pre_activation, actor_q, **extra) -> dict:
         "actor_q": actor_q,
         **extra,
     }
+
+
+def dagger_loss_fn(actor_model, observations, teacher_actions):
+    """Computes the mean squared error to the teacher's actions, both in [-1, 1]."""
+    output = actor_model(observations)
+    # A `ClippedNormal`'s mean has no gradient out of bounds, so a student that
+    # overshot would never come back.
+    actions = (
+        output.loc if isinstance(output, ClippedNormal)
+        else deterministic_action(output)
+    )
+    return jnp.mean(jnp.square(actions - teacher_actions))
 
 
 def ddpg_actor_loss_fn(

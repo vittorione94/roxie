@@ -13,6 +13,7 @@ from roxie.agents.hyperparams import DDPGHyperparams, build_hyperparams
 from roxie.agents.utils import (
     build_replay,
     fused_grad_steps,
+    imitate_teacher,
     reduce_diagnostics,
     sample_replay,
     soft_update,
@@ -69,6 +70,10 @@ def _ddpg_grad_step(
         action_low,
         action_high,
         hp.pre_activation_coef,
+    )
+    actor_loss, actor_aux, actor_grads = imitate_teacher(
+        state, re_packed_samples["observations"],
+        re_packed_samples["teacher_actions"], actor_loss, actor_aux, actor_grads,
     )
     state.actor_optimizer.update(state.actor, actor_grads)
 

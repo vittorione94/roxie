@@ -122,7 +122,7 @@ def _prepared_rollout(agent, key):
     obs_mean, obs_std = agent._frozen_obs_norm()
     # `_prepare_rollout` returns the state it was handed, so the agent re-adopts
     # it — the same contract every pass has.
-    agent.state, agent.adv_scale, *tensors, _rollout_stats = _prepare_rollout(
+    agent.state, agent.adv_scale, *tensors, _labels, _stats = _prepare_rollout(
         agent.state,
         agent.adv_scale,
         hp=agent.hp,

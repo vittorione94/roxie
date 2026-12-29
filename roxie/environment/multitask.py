@@ -88,9 +88,11 @@ class TaskLayout:
     def compose(self, parts):
         """Pads each task's `(n_k, D_k)` observations and appends the one-hot."""
         rows = []
+        # Not `self.width`: a teacher's observations have widths of their own.
+        width = max(obs.shape[1] for obs in parts)
         for k, obs in enumerate(parts):
             n = obs.shape[0]
-            pad = jnp.zeros((n, self.width - obs.shape[1]), dtype=obs.dtype)
+            pad = jnp.zeros((n, width - obs.shape[1]), dtype=obs.dtype)
             hot = jnp.broadcast_to(
                 jnp.asarray(self._eye[k], dtype=obs.dtype), (n, len(self.names))
             )
@@ -219,6 +221,15 @@ class MultiTaskEnv:
         return VecState(env_state=states, obs=obs), Timestep(
             obs=obs, reward=zeros, terminated=false, truncated=false, info={},
         )
+
+    def teacher_observation(self, state, key, params=None):
+        """What a teacher sees of every world, composed as `obs` is."""
+        keys = jax.random.split(key, len(self.envs))
+        return self.layout.compose([
+            env.teacher_observation(sub, k, p)
+            for env, sub, k, p in zip(
+                self.envs, state.env_state, keys, self._params(params))
+        ])
 
     def step(self, state, action, key, reset_pool=None, params=None):
         """Steps every task on its own block of the batch."""

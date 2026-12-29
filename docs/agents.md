@@ -112,6 +112,12 @@ On a multi-task env the statistics keep one row per task, and a single-task env 
 
 No backlog is queued — the boundary jumps to wherever `steps` now is, so a restored checkpoint resumes on schedule. PPO overrides the whole gate: its work is due when a rollout has finished, which its queue answers directly.
 
+### Learning from a teacher
+
+`set_teacher` makes any learning agent a student ([training.md](training.md#from-a-teacher)). The [`Teacher`](../roxie/agents/teacher.py) is another run's actor and observation statistics. It rides on the `TrainState`, so the fused chunk labels states with it, and each label is stored as the transition's `teacher_action`: the privileged observation never enters the replay. `rl_weight` sits beside it, a traced scalar that `learn` refreshes from the schedule.
+
+A new agent supports this by passing its actor's loss, diagnostics and gradient through `imitate_teacher` just before the optimizer step, and by adding `state.imitation_keys` to the diagnostics of any step that skips the actor. Without a teacher `imitate_teacher` returns what it was given.
+
 ### Diagnostics are banked on device, drained per epoch
 
 An agent reports the health of its update through `record_diagnostics` at the end of a pass and `pop_diagnostics`, which the trainer drains once per epoch under `train/`. Only the keys differ between agents — the plumbing is a `DiagnosticsTracker` ([`roxie/utils/diagnostics.py`](../roxie/utils/diagnostics.py)) that knows nothing about agents.

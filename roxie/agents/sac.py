@@ -13,6 +13,7 @@ from roxie.agents.hyperparams import SACHyperparams, build_hyperparams
 from roxie.agents.utils import (
     build_replay,
     fused_grad_steps,
+    imitate_teacher,
     make_optimizer,
     reduce_diagnostics,
     sample_replay,
@@ -92,6 +93,10 @@ def _sac_grad_step(
             action_high,
             hp.twin_q_weight,
         )
+        actor_loss, actor_aux, actor_grads = imitate_teacher(
+            st, re_packed_samples["observations"],
+            re_packed_samples["teacher_actions"], actor_loss, actor_aux, actor_grads,
+        )
         st.actor_optimizer.update(st.actor, actor_grads)
 
         if hp.auto_alpha:
@@ -105,7 +110,9 @@ def _sac_grad_step(
 
     def _skip_actor_update(operand):
         zero = jnp.array(0.0, dtype=critic_loss.dtype)
-        return zero, skipped_actor_aux(critic_loss.dtype, "alpha", "entropy")
+        return zero, skipped_actor_aux(
+            critic_loss.dtype, "alpha", "entropy", *state.imitation_keys
+        )
 
     operand = (state, log_alpha_module, alpha_optimizer)
     if update_actor is None:

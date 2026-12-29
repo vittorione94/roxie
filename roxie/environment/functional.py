@@ -54,6 +54,16 @@ class FuncEnv(Generic[StateType, ObsType, ActType, ParamsType]):
         """Extracts the observation seen by the policy."""
         raise NotImplementedError
 
+    def teacher_observation(
+        self, state: StateType, rng: Any, params: ParamsType | None = None,
+    ) -> ObsType:
+        """Extracts what a teacher policy sees, such as privileged state.
+
+        It must lay out the `observation` of the env the teacher trained in.
+        Defaults to the student's own observation.
+        """
+        return self.observation(state, rng, params)
+
     def reward(
         self, state: StateType, action: ActType, next_state: StateType, rng: Any,
         params: ParamsType | None = None,
@@ -124,6 +134,7 @@ class FuncEnv(Generic[StateType, ObsType, ActType, ParamsType]):
         self.initial = func(self.initial)
         self.transition = func(self.transition)
         self.observation = func(self.observation)
+        self.teacher_observation = func(self.teacher_observation)
         self.reward = func(self.reward)
         self.terminal = func(self.terminal)
         self.truncal = func(self.truncal)
