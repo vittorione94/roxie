@@ -8,6 +8,7 @@ import distrax
 import jax
 import jax.numpy as jnp
 from flax import nnx
+from jax.typing import DTypeLike
 
 from roxie.models.vision import vision_encoder
 from roxie.utils import precision
@@ -19,7 +20,9 @@ from roxie.utils.math import (
 )
 
 
-def torch_linear_init(fan_in: int, gain: float = 1.0):
+def torch_linear_init(
+    fan_in: int, gain: float = 1.0
+) -> tuple[Callable, Callable]:
     """`(kernel_init, bias_init)` matching `torch.nn.Linear`'s own defaults.
 
     Both are U(-b, b) with b = 1/sqrt(fan_in); only the kernel takes `gain`, the
@@ -28,10 +31,14 @@ def torch_linear_init(fan_in: int, gain: float = 1.0):
     """
     bound = 1.0 / math.sqrt(fan_in)
 
-    def kernel(key, shape, dtype=precision.FLOAT):
+    def kernel(
+        key: jax.Array, shape: Sequence[int], dtype: DTypeLike = precision.FLOAT
+    ) -> jnp.ndarray:
         return gain * jax.random.uniform(key, shape, dtype, -bound, bound)
 
-    def bias(key, shape, dtype=precision.FLOAT):
+    def bias(
+        key: jax.Array, shape: Sequence[int], dtype: DTypeLike = precision.FLOAT
+    ) -> jnp.ndarray:
         return jax.random.uniform(key, shape, dtype, -bound, bound)
 
     return kernel, bias
@@ -45,7 +52,7 @@ def _log_one_minus_tanh_sq(u: jnp.ndarray) -> jnp.ndarray:
 class TanhNormal:
     """Diagonal Gaussian distribution squashed through a tanh transformation."""
 
-    def __init__(self, loc: jnp.ndarray, scale: jnp.ndarray):
+    def __init__(self, loc: jnp.ndarray, scale: jnp.ndarray) -> None:
         self._base = distrax.MultivariateNormalDiag(loc, scale)
 
     @property
@@ -62,11 +69,15 @@ class TanhNormal:
         """Evaluates the log-density of tanh(u) using the pre-activation array u."""
         return self._base.log_prob(u) - jnp.sum(_log_one_minus_tanh_sq(u), axis=-1)
 
-    def sample(self, seed, sample_shape=()):
+    def sample(
+        self, seed: jax.Array, sample_shape: tuple[int, ...] = ()
+    ) -> jnp.ndarray:
         """Draws squashed action samples in (-1, 1)."""
         return jnp.tanh(self._base.sample(seed=seed, sample_shape=sample_shape))
 
-    def sample_from_pre(self, seed, sample_shape=()):
+    def sample_from_pre(
+        self, seed: jax.Array, sample_shape: tuple[int, ...] = ()
+    ) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Draws a sample, returning `(action, pre_activation)`."""
         u = self._base.sample(seed=seed, sample_shape=sample_shape)
         return jnp.tanh(u), u
@@ -79,7 +90,7 @@ class TanhNormal:
         """Returns the pre-squash diagonal scale array."""
         return self._base.stddev()
 
-    def entropy(self, seed=None) -> jnp.ndarray:
+    def entropy(self, seed: jax.Array | None = None) -> jnp.ndarray:
         """Estimates squashed distribution entropy using a single sample draw."""
         if seed is None:
             seed = jax.random.PRNGKey(0)
@@ -91,7 +102,7 @@ class TanhNormal:
 class ClippedNormal:
     """Diagonal Gaussian whose actions are clipped, not squashed, into [-1, 1]."""
 
-    def __init__(self, loc: jnp.ndarray, scale: jnp.ndarray):
+    def __init__(self, loc: jnp.ndarray, scale: jnp.ndarray) -> None:
         self._base = distrax.MultivariateNormalDiag(loc, scale)
 
     @property
@@ -108,13 +119,17 @@ class ClippedNormal:
         """Evaluates the Gaussian log-density of the unclipped draw `u`."""
         return self._base.log_prob(u)
 
-    def sample(self, seed, sample_shape=()):
+    def sample(
+        self, seed: jax.Array, sample_shape: tuple[int, ...] = ()
+    ) -> jnp.ndarray:
         """Draws clipped action samples in [-1, 1]."""
         return jnp.clip(
             self._base.sample(seed=seed, sample_shape=sample_shape), -1.0, 1.0
         )
 
-    def sample_from_pre(self, seed, sample_shape=()):
+    def sample_from_pre(
+        self, seed: jax.Array, sample_shape: tuple[int, ...] = ()
+    ) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Draws a sample, returning `(clipped_action, unclipped_draw)`."""
         u = self._base.sample(seed=seed, sample_shape=sample_shape)
         return jnp.clip(u, -1.0, 1.0), u
@@ -127,7 +142,7 @@ class ClippedNormal:
         """Returns the diagonal scale array."""
         return self._base.stddev()
 
-    def entropy(self, seed=None) -> jnp.ndarray:
+    def entropy(self, seed: jax.Array | None = None) -> jnp.ndarray:
         """The exact Gaussian entropy; no draw is needed, so `seed` is ignored."""
         del seed
         # distrax returns float64 here even for float32 params, whatever
@@ -135,7 +150,9 @@ class ClippedNormal:
         return self._base.entropy().astype(self._base.loc.dtype)
 
 
-def deterministic_action(output) -> jnp.ndarray:
+def deterministic_action(
+    output: jnp.ndarray | TanhNormal | ClippedNormal
+) -> jnp.ndarray:
     """Extracts deterministic evaluation actions from a policy output."""
     return output if isinstance(output, jax.Array) else output.mean()
 
@@ -161,7 +178,7 @@ class DeterministicActor(nnx.Module):
         output_init_scale: float = 0.01,
         vision: Optional[Mapping] = None,
         columns: Optional[Sequence[Sequence[int]]] = None,
-    ):
+    ) -> None:
         self.use_layer_norm = use_layer_norm
         self.activation_fn = activation_fn
         self.action_dim = action_dim
@@ -239,7 +256,7 @@ class StochasticActor(nnx.Module):
         torch_init: bool = False,
         vision: Optional[Mapping] = None,
         columns: Optional[Sequence[Sequence[int]]] = None,
-    ):
+    ) -> None:
         if log_std_param and state_dependent_std:
             raise ValueError(
                 "log_std_param parameterizes a single shared log sigma; it "
@@ -307,7 +324,7 @@ class StochasticActor(nnx.Module):
                 jnp.full((action_dim,), std_bias, dtype=precision.FLOAT)
             )
 
-    def __call__(self, x: jnp.ndarray) -> TanhNormal:
+    def __call__(self, x: jnp.ndarray) -> TanhNormal | ClippedNormal:
         x = read_columns(x, self.columns)
         if self.encoder is not None:
             x = self.encoder(x)
@@ -342,7 +359,7 @@ def deterministic_step_fn(
     key: jax.Array,
     noise_module: nnx.Module,
     evaluate: bool = False,
-):
+) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Executes action selection for a deterministic policy with exploration noise."""
     action = finite_or_zero(actor_model(observation))
     noisy_action = noise_module.add_noise(action, key, evaluate)
@@ -356,8 +373,11 @@ def stochastic_step_fn(
     observation: jnp.ndarray,
     evaluate: bool,
     key: jax.Array,
-    critic_model: nnx.Module = None,
-):
+    critic_model: nnx.Module | None = None,
+) -> tuple[
+    jnp.ndarray, jnp.ndarray, jnp.ndarray | None, jnp.ndarray | None,
+    jnp.ndarray | None,
+]:
     """Executes action selection for a stochastic policy in a single dispatch."""
     distribution = actor_model(observation)
     mode = finite_or_zero(deterministic_action(distribution))

@@ -5,7 +5,8 @@ the env state as one vector, so a reset changes a world's physics without
 recompiling, and the critic can be shown exactly what was drawn.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from types import ModuleType
 from typing import Any
 
 import jax
@@ -28,10 +29,10 @@ class PhysicsRandomization:
 
     def __init__(
         self,
-        ranges: Mapping[str, tuple[float, float]],
+        ranges: Mapping[str, Sequence[float]],
         model: mujoco.MjModel,
         nominal: bool = False,
-    ):
+    ) -> None:
         """Lays the factors out as one vector.
 
         Args:
@@ -75,7 +76,9 @@ class PhysicsRandomization:
             return jnp.ones(self.size, FLOAT)
         return jax.random.uniform(key, (self.size,), FLOAT, self._low, self._high)
 
-    def scaled_fields(self, model: Any, factors, xp=jnp) -> dict[str, Any]:
+    def scaled_fields(
+        self, model: Any, factors: jax.Array | np.ndarray, xp: ModuleType = jnp
+    ) -> dict[str, Any]:
         """The model fields the factors change, by name.
 
         Args:

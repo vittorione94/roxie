@@ -14,6 +14,8 @@ weights the first learning pass draws by, then `update` at every epoch
 boundary.
 """
 
+from collections.abc import Mapping, Sequence
+
 import numpy as np
 
 
@@ -24,11 +26,11 @@ class WeightedTasks:
         weights: task name to its relative weight; a task left out weighs 1.
     """
 
-    def __init__(self, weights):
+    def __init__(self, weights: Mapping[str, float]) -> None:
         self.weights = {str(k): float(v) for k, v in dict(weights).items()}
         self._weights = None
 
-    def start(self, task_names):
+    def start(self, task_names: Sequence[str]) -> np.ndarray:
         """Orders the weights by the env's tasks and returns them."""
         unknown = sorted(set(self.weights) - set(task_names))
         if unknown:
@@ -41,7 +43,7 @@ class WeightedTasks:
         self._weights = w / w.sum()
         return self._weights
 
-    def update(self, scores):
+    def update(self, scores: Sequence[float] | np.ndarray) -> np.ndarray:
         """Returns the fixed weights, whatever `scores` says."""
         del scores
         return self._weights
@@ -62,21 +64,27 @@ class LearningProgressTasks:
         slow_rate: step size of the slow moving average.
     """
 
-    def __init__(self, score_scale, floor=0.2, fast_rate=0.5, slow_rate=0.1):
+    def __init__(
+        self,
+        score_scale: float,
+        floor: float = 0.2,
+        fast_rate: float = 0.5,
+        slow_rate: float = 0.1,
+    ) -> None:
         self.score_scale = float(score_scale)
         self.floor = float(floor)
         self.fast_rate = float(fast_rate)
         self.slow_rate = float(slow_rate)
         self._fast = self._slow = None
 
-    def start(self, task_names):
+    def start(self, task_names: Sequence[str]) -> np.ndarray:
         """Sizes the averages for the env's tasks; returns uniform weights."""
         k = len(task_names)
         self._fast = np.full(k, np.nan)
         self._slow = np.full(k, np.nan)
         return np.full(k, 1.0 / k)
 
-    def update(self, scores):
+    def update(self, scores: Sequence[float] | np.ndarray) -> np.ndarray:
         """Folds an epoch's per-task scores in and returns the new weights.
 
         Args:

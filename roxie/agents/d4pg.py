@@ -1,6 +1,7 @@
 """Distributed Distributional Deep Deterministic Policy Gradient (D4PG) agent."""
 
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -26,12 +27,14 @@ def _d4pg_grad_step(
     key: jax.Array,
     *,
     hp: DDPGHyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
     obs_mean: jnp.ndarray,
     obs_std: jnp.ndarray,
-):
+) -> tuple[
+    jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray], dict[str, jnp.ndarray],
+]:
     """Executes a single D4PG gradient step updating actor and categorical critic networks."""
     key, noise_key = jax.random.split(key)
     re_packed_samples = sample_replay(
@@ -85,10 +88,10 @@ def _d4pg_grad_steps(
     key: jax.Array,
     n_steps: int,
     hp: DDPGHyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
-):
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+) -> LearningOutput:
     """Runs one learning pass of D4PG gradient steps via `jax.lax.scan`."""
     obs_mean, obs_std = obs_mean_std(state.obs_stats, hp.obs_norm_eps)
 
@@ -125,7 +128,9 @@ class D4PG(DDPG):
         Barth-Maron et al., 2018: https://arxiv.org/abs/1804.08617
     """
 
-    def _compile_and_run(self, agent_rng: jax.Array, target_steps: int):
+    def _compile_and_run(
+        self, agent_rng: jax.Array, target_steps: int
+    ) -> tuple[int, LearningOutput]:
         """Runs one fused learning pass to update the agent."""
         return target_steps, _d4pg_grad_steps(
             self.state,

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import contextlib
 import os
+from collections.abc import Iterator, Mapping
+from types import ModuleType
 from typing import Any, NamedTuple
 
 import jax
@@ -17,10 +19,10 @@ from flax import struct
 # `dce_jaxpr` has no public alias (JAX 0.11).
 from jax._src.interpreters import partial_eval as pe
 from jax.experimental import io_callback
-from mujoco import batch
+from mujoco import batch, mjx
 from mujoco_playground._src import mjx_env
 
-from roxie.environment.functional import space_size
+from roxie.environment.functional import FuncEnv, space_size
 from roxie.utils.precision import FLOAT
 
 
@@ -56,7 +58,9 @@ DIVERGED_OBS_LIMIT = 1e3
 UNCAPPED_EVAL_STEPS = 1000
 
 
-def nonfinite_worlds(obs, reward, xp=jnp):
+def nonfinite_worlds(
+    obs: jax.Array, reward: jax.Array, xp: ModuleType = jnp
+) -> jax.Array:
     """Identifies worlds whose step diverged: non-finite, or past the limit."""
     n = obs.shape[0]
     # `<=` is False on NaN and on Inf, so this also catches non-finite values.
@@ -66,7 +70,9 @@ def nonfinite_worlds(obs, reward, xp=jnp):
     return ~(sane_obs & xp.isfinite(reward))
 
 
-def zero_worlds(mask, x, xp=jnp):
+def zero_worlds(
+    mask: jax.Array, x: jax.Array, xp: ModuleType = jnp
+) -> jax.Array:
     """Selectively zeroes worlds based on a boolean mask."""
     x = xp.asarray(x)
     return xp.where(mask.reshape((-1,) + (1,) * (x.ndim - 1)), 0.0, x)
@@ -75,7 +81,9 @@ def zero_worlds(mask, x, xp=jnp):
 class JaxVectorEnv:
     """A `FuncEnv` batched across `num_envs` worlds via `jax.vmap`."""
 
-    def __init__(self, func_env, num_envs: int, max_episode_steps: int = 0):
+    def __init__(
+        self, func_env: FuncEnv, num_envs: int, max_episode_steps: int = 0
+    ) -> None:
         self.func_env = func_env
         self.num_envs = int(num_envs)
         self.max_episode_steps = int(max_episode_steps)
@@ -109,7 +117,9 @@ class JaxVectorEnv:
             func_env.transition_info, in_axes=(0, 0, 0, None)
         )
 
-    def reset(self, key, params=None, num_envs: int | None = None):
+    def reset(
+        self, key: jax.Array, params: Any = None, num_envs: int | None = None
+    ) -> tuple[VecState, Timestep]:
         """Initializes fresh episodes for `num_envs` worlds."""
         n = self.num_envs if num_envs is None else int(num_envs)
         keys = jax.random.split(key, n)
@@ -126,9 +136,13 @@ class JaxVectorEnv:
         )
 
     def step(
-        self, state: VecState, action, key, reset_pool: VecState | None = None,
-        params=None,
-    ):
+        self,
+        state: VecState,
+        action: jax.Array,
+        key: jax.Array,
+        reset_pool: VecState | None = None,
+        params: Any = None,
+    ) -> tuple[VecState, Timestep]:
         """Executes one control step and gathers fresh starts for done worlds."""
         step_key, pool_key = jax.random.split(key)
         keys = jax.random.split(step_key, self.num_envs)
@@ -183,19 +197,27 @@ class JaxVectorEnv:
             return stepped, timestep
         return self._autoreset(stepped, done, reset_pool, pool_key), timestep
 
-    def teacher_observation(self, state: VecState, key, params=None):
+    def teacher_observation(
+        self, state: VecState, key: jax.Array, params: Any = None
+    ) -> jax.Array:
         """What a teacher policy sees of every world's current state."""
         keys = jax.random.split(key, self.num_envs)
         return jax.vmap(self.func_env.teacher_observation, in_axes=(0, 0, None))(
             state.env_state, keys, params,
         )
 
-    def _autoreset(self, stepped: VecState, done, reset_pool: VecState, key):
+    def _autoreset(
+        self,
+        stepped: VecState,
+        done: jax.Array,
+        reset_pool: VecState,
+        key: jax.Array,
+    ) -> VecState:
         """Replaces done worlds with randomly gathered starts from the pool."""
         pool_size = reset_pool.obs.shape[0]
         idx = jax.random.randint(key, (self.num_envs,), 0, pool_size)
 
-        def _leaf(pool_leaf, s):
+        def _leaf(pool_leaf: Any, s: Any) -> Any:
             if not (isinstance(s, jnp.ndarray) and s.shape[:1] == done.shape):
                 return s
             return jnp.where(
@@ -217,11 +239,18 @@ _BATCH_DERIVED = (
 
 
 @contextlib.contextmanager
-def _physics_already_stepped(action, fields, n_substeps):
+def _physics_already_stepped(
+    action: jax.Array, fields: Mapping[str, jax.Array], n_substeps: int
+) -> Iterator[None]:
     """Makes a task's `mjx_env.step` return results the batch already computed."""
     real = mjx_env.step
 
-    def step(model, data, task_action, task_substeps=1):
+    def step(
+        model: mjx.Model,
+        data: mjx.Data,
+        task_action: jax.Array,
+        task_substeps: int = 1,
+    ) -> mjx.Data:
         del model
         if task_action is not action or task_substeps != n_substeps:
             raise ValueError(
@@ -238,7 +267,7 @@ def _physics_already_stepped(action, fields, n_substeps):
 
 
 def fields_the_task_reads_that_batch_never_updates(
-    func_env, n_substeps: int,
+    func_env: FuncEnv, n_substeps: int
 ) -> list[str]:
     """The `data` fields the task's step reads that the batch does not return."""
     key = jax.random.PRNGKey(0)
@@ -247,7 +276,9 @@ def fields_the_task_reads_that_batch_never_updates(
     fields = {name: getattr(state.data, name) for name in returned - {"ctrl"}}
     action = jax.ShapeDtypeStruct(func_env.action_space.shape, FLOAT)
 
-    def outputs(state, fields, action):
+    def outputs(
+        state: mjx_env.State, fields: dict[str, jax.Array], action: jax.Array
+    ) -> mjx_env.State:
         with _physics_already_stepped(action, fields, n_substeps):
             next_state = func_env.transition(state, action, key)
         # The next `data` passes every field through, read or not.
@@ -278,8 +309,13 @@ class BatchVectorEnv(JaxVectorEnv):
     upstream task's observation and reward stay in the compiled program.
     """
 
-    def __init__(self, func_env, num_envs: int, max_episode_steps: int = 0,
-                 num_threads: int | None = None):
+    def __init__(
+        self,
+        func_env: FuncEnv,
+        num_envs: int,
+        max_episode_steps: int = 0,
+        num_threads: int | None = None,
+    ) -> None:
         super().__init__(func_env, num_envs, max_episode_steps)
         nthread = int(num_threads or _available_cores())
         self._batch = batch.Batch(
@@ -323,7 +359,7 @@ class BatchVectorEnv(JaxVectorEnv):
             return (self.num_envs,)
         return shape[:-1] + (3, 3) if name.endswith("xmat") else shape
 
-    def _load_physics(self, physics):
+    def _load_physics(self, physics: np.ndarray) -> np.ndarray:
         """Gives the worlds that drew new physics their own model values.
 
         Returns:
@@ -341,7 +377,12 @@ class BatchVectorEnv(JaxVectorEnv):
             self._physics[ids] = physics[ids]
         return redrawn
 
-    def _step_physics(self, carried, action, physics=None):
+    def _step_physics(
+        self,
+        carried: dict[str, jax.Array],
+        action: jax.Array,
+        physics: jax.Array | None = None,
+    ) -> dict[str, np.ndarray]:
         """Steps every world, reloading those the program moved since last time.
 
         The rows stay authoritative at float64 between steps. A world's carried
@@ -372,7 +413,13 @@ class BatchVectorEnv(JaxVectorEnv):
         self._last = {name: out[name] for name in _BATCH_CARRIED}
         return out
 
-    def _transition(self, state, action, keys, params):
+    def _transition(
+        self,
+        state: mjx_env.State,
+        action: jax.Array,
+        keys: jax.Array,
+        params: Any,
+    ) -> mjx_env.State:
         carried = {name: getattr(state.data, name) for name in _BATCH_CARRIED}
         # Ordered: the rows are stateful, so steps must run in sequence with each
         # other and with the loop feeding them.
@@ -382,7 +429,12 @@ class BatchVectorEnv(JaxVectorEnv):
             ordered=True,
         )
 
-        def one(world, world_action, key, world_fields):
+        def one(
+            world: mjx_env.State,
+            world_action: jax.Array,
+            key: jax.Array,
+            world_fields: dict[str, jax.Array],
+        ) -> mjx_env.State:
             with _physics_already_stepped(
                 world_action, world_fields, self._n_substeps,
             ):

@@ -1,6 +1,7 @@
 """Twin Delayed D4PG (TD4) agent."""
 
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -24,15 +25,17 @@ from roxie.utils.math import obs_mean_std
 def _td4_grad_step(
     state: TrainState,
     key: jax.Array,
-    update_actor,
+    update_actor: jnp.ndarray,
     *,
     hp: TD3Hyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
     obs_mean: jnp.ndarray,
     obs_std: jnp.ndarray,
-):
+) -> tuple[
+    jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray], dict[str, jnp.ndarray],
+]:
     """Executes a single TD4 gradient step, conditionally updating policy and target networks."""
     key, noise_key = jax.random.split(key)
     re_packed_samples = sample_replay(
@@ -55,7 +58,9 @@ def _td4_grad_step(
     )
     state.critic_optimizer.update(state.critic, critic_grads)
 
-    def _actor_update(state):
+    def _actor_update(
+        state: TrainState
+    ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
         (actor_loss, actor_aux), actor_grads = nnx.value_and_grad(
             td4_actor_loss_fn, has_aux=True
         )(
@@ -76,7 +81,9 @@ def _td4_grad_step(
         soft_update(state.target_critic, state.critic, hp.tau)
         return actor_loss, actor_aux
 
-    def _skip_actor_update(state):
+    def _skip_actor_update(
+        state: TrainState
+    ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
         zero = jnp.array(0.0, dtype=critic_loss.dtype)
         return zero, skipped_actor_aux(
             critic_loss.dtype, "pre_act_penalty", *state.imitation_keys
@@ -99,10 +106,10 @@ def _td4_grad_steps(
     key: jax.Array,
     n_steps: int,
     hp: TD3Hyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
-):
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+) -> LearningOutput:
     """Runs one learning pass of TD4 gradient steps via `jax.lax.scan`."""
     obs_mean, obs_std = obs_mean_std(state.obs_stats, hp.obs_norm_eps)
 
@@ -145,7 +152,9 @@ class TD4(D4PG):
 
     hyperparams_cls = TD3Hyperparams
 
-    def _compile_and_run(self, agent_rng: jax.Array, target_steps: int):
+    def _compile_and_run(
+        self, agent_rng: jax.Array, target_steps: int
+    ) -> tuple[int, LearningOutput]:
         """Runs one fused learning pass to update the agent."""
         return target_steps, _td4_grad_steps(
             self.state,

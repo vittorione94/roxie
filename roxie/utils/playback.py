@@ -112,7 +112,9 @@ def _saved(checkpoint_path: str) -> dict[str, Any]:
     )
 
 
-def _task_input(checkpoint_path: str, task: int, width: int):
+def _task_input(
+    checkpoint_path: str, task: int, width: int
+) -> tuple[Callable[[jnp.ndarray], jnp.ndarray], int]:
     """`(widen, obs_size)`, making one task's observation a multi-task policy's."""
     metadata = _saved(checkpoint_path)["metadata"]
     columns = tuple(map(column_ranges, metadata["task_columns"]))
@@ -125,7 +127,7 @@ def _task_input(checkpoint_path: str, task: int, width: int):
         )
     hot = np.eye(len(columns), dtype=np.float32)[task]
 
-    def widen(obs):
+    def widen(obs: jnp.ndarray) -> jnp.ndarray:
         return jnp.concatenate([spread_columns(obs, columns[task], padded), hot])
 
     return widen, padded + len(columns)
@@ -171,7 +173,7 @@ def _load_world(
         widen, obs_size = _task_input(checkpoint_path, task, obs_size)
 
     @jax.jit
-    def observe(state):
+    def observe(state: Any) -> jnp.ndarray:
         obs = func_env.observation(state, jax.random.PRNGKey(0))
         return obs if widen is None else widen(obs)
 
@@ -267,7 +269,9 @@ def frame_dt(func_env: Any, model: Any) -> float:
     )
 
 
-def make_stepper(cfg: Any, func_env: Any, *, verbose: bool = True):
+def make_stepper(
+    cfg: Any, func_env: Any, *, verbose: bool = True
+) -> tuple[Callable, Callable]:
     """Returns `(reset, step)` for one world, with its physics in C MuJoCo.
 
     A functional env with no MuJoCo task behind it has no physics to move, and
@@ -289,7 +293,7 @@ def make_stepper(cfg: Any, func_env: Any, *, verbose: bool = True):
     key = jax.random.PRNGKey(0)
 
     @jax.jit
-    def step(state, action):
+    def step(state: Any, action: jnp.ndarray) -> Any:
         return func_env.transition(state, action, key)
 
     return jax.jit(func_env.initial), step

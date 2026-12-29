@@ -1,6 +1,7 @@
 """Mathematical utilities, quaternion transformations, and running statistics."""
 
 import functools
+from collections.abc import Sequence
 
 import flax.struct as struct
 import jax
@@ -52,14 +53,18 @@ def normalize_obs(
     return jnp.concatenate([z, hot], axis=-1)
 
 
-def column_ranges(columns):
+def column_ranges(
+    columns: Sequence[Sequence[int]] | None
+) -> tuple[tuple[int, int], ...] | None:
     """A config's `[start, stop)` pairs as a hashable tuple; None stays None."""
     if columns is None:
         return None
     return tuple((int(start), int(stop)) for start, stop in columns)
 
 
-def read_columns(observation: jnp.ndarray, columns) -> jnp.ndarray:
+def read_columns(
+    observation: jnp.ndarray, columns: Sequence[Sequence[int]] | None
+) -> jnp.ndarray:
     """The columns of a flat observation one network reads; None reads all."""
     if columns is None:
         return observation
@@ -113,7 +118,7 @@ def update_obs_stats(stats: ObsStats, batch_obs: jnp.ndarray) -> ObsStats:
         )
     features, hot = batch_obs[:, :width], batch_obs[:, width:]
 
-    def per_task(values):
+    def per_task(values: jnp.ndarray) -> jnp.ndarray:
         # HIGHEST: GPU tf32 would round observations to a 10-bit mantissa.
         return jnp.einsum(
             "bk,bd->kd", hot, values, precision=jax.lax.Precision.HIGHEST,
@@ -140,7 +145,7 @@ def normalize_samples(
     samples: dict,
     mean: jnp.ndarray,
     std: jnp.ndarray,
-    clip: float,
+    clip: float | None,
     enabled: bool = True,
 ) -> dict:
     """Normalizes observation and next_observation entries in a sample dictionary."""

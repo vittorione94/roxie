@@ -11,6 +11,7 @@ from typing import Any, Callable, Generic, TypeVar
 import jax
 import numpy as np
 from gymnasium import spaces
+from numpy.typing import ArrayLike, DTypeLike
 
 StateType = TypeVar("StateType")
 ObsType = TypeVar("ObsType")
@@ -149,7 +150,12 @@ class FuncEnv(Generic[StateType, ObsType, ActType, ParamsType]):
         self.transition_info = func(self.transition_info)
 
 
-def box(low, high, shape=None, dtype=np.float32) -> spaces.Box:
+def box(
+    low: ArrayLike,
+    high: ArrayLike,
+    shape: tuple[int, ...] | None = None,
+    dtype: DTypeLike = np.float32,
+) -> spaces.Box:
     """Creates a `gymnasium.spaces.Box` tolerant of JAX arrays as bounds."""
     low = np.asarray(low, dtype=dtype)
     high = np.asarray(high, dtype=dtype)
@@ -163,7 +169,7 @@ def box(low, high, shape=None, dtype=np.float32) -> spaces.Box:
     )
 
 
-def unbounded_box(size: int, dtype=np.float32) -> spaces.Box:
+def unbounded_box(size: int, dtype: DTypeLike = np.float32) -> spaces.Box:
     """Creates an unbounded Box space of the specified size."""
     return spaces.Box(low=-np.inf, high=np.inf, shape=(int(size),), dtype=dtype)
 

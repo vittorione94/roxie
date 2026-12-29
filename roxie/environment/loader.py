@@ -3,14 +3,14 @@
 import copy
 import functools
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 from hydra.utils import get_method
 from omegaconf import DictConfig, OmegaConf, open_dict
-from mujoco_playground import registry
+from mujoco_playground import State, registry
 
 from roxie.environment import functional
 from roxie.environment.functional import FuncEnv
@@ -25,7 +25,7 @@ class PlaygroundFuncEnv(FuncEnv):
     `None` for an env that renders nothing.
     """
 
-    def __init__(self, env: Any, impl: str, nworld: int | None = None):
+    def __init__(self, env: Any, impl: str, nworld: int | None = None) -> None:
         self.env = env
         obs_size = (
             env.observation_size if nworld is None
@@ -51,7 +51,9 @@ class PlaygroundFuncEnv(FuncEnv):
         self.metadata = {"jax": True, "impl": impl}
         self.randomization = None
 
-    def randomized(self, ranges, nominal: bool = False) -> "PlaygroundFuncEnv":
+    def randomized(
+        self, ranges: Mapping[str, Sequence[float]], nominal: bool = False
+    ) -> "PlaygroundFuncEnv":
         """This env with physics drawn per episode, which only the critic sees.
 
         Args:
@@ -70,7 +72,9 @@ class PlaygroundFuncEnv(FuncEnv):
         )
         return env
 
-    def _with_physics(self, factors, run):
+    def _with_physics(
+        self, factors: jax.Array, run: Callable[[], State]
+    ) -> State:
         """The state `run` returns on the scaled model, carrying the factors."""
         # Playback finds a model's C physics by its identity, so keep it if we can.
         if self.randomization.nominal:
@@ -87,21 +91,29 @@ class PlaygroundFuncEnv(FuncEnv):
                 self.env._mjx_model = model
         return state.replace(info={**state.info, "physics": factors})
 
-    def initial(self, rng, params=None):
+    def initial(self, rng: jax.Array, params: Any = None) -> State:
         if self.randomization is None:
             return self.env.reset(rng)
         # Folded in, not split off: evaluation starts where a plain run's does.
         factors = self.randomization.draw(jax.random.fold_in(rng, 1))
         return self._with_physics(factors, lambda: self.env.reset(rng))
 
-    def transition(self, state, action, rng, params=None):
+    def transition(
+        self,
+        state: State,
+        action: jax.Array,
+        rng: jax.Array | None,
+        params: Any = None,
+    ) -> State:
         if self.randomization is None:
             return self.env.step(state, action)
         return self._with_physics(
             state.info["physics"], lambda: self.env.step(state, action)
         )
 
-    def observation(self, state, rng, params=None):
+    def observation(
+        self, state: State, rng: jax.Array, params: Any = None
+    ) -> jax.Array:
         obs = state.obs
         if self._obs_keys is not None:
             obs = jnp.concatenate([
@@ -111,19 +123,36 @@ class PlaygroundFuncEnv(FuncEnv):
             obs = jnp.concatenate([obs, state.info["physics"]])
         return obs
 
-    def reward(self, state, action, next_state, rng, params=None):
+    def reward(
+        self,
+        state: State,
+        action: jax.Array,
+        next_state: State,
+        rng: jax.Array,
+        params: Any = None,
+    ) -> jax.Array:
         return next_state.reward
 
-    def terminal(self, state, rng, params=None):
+    def terminal(
+        self, state: State, rng: jax.Array, params: Any = None
+    ) -> jax.Array:
         return state.done.astype(jnp.bool_)
 
-    def truncal(self, state, rng, params=None):
+    def truncal(
+        self, state: State, rng: jax.Array, params: Any = None
+    ) -> jax.Array:
         return jnp.asarray(state.info.get("truncation", False), dtype=jnp.bool_)
 
-    def transition_info(self, state, action, next_state, params=None):
+    def transition_info(
+        self,
+        state: State,
+        action: jax.Array,
+        next_state: State,
+        params: Any = None,
+    ) -> dict[str, Any]:
         return {"metrics": next_state.metrics}
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         if name.startswith("__") or "env" not in self.__dict__:
             raise AttributeError(name)
         return getattr(self.env, name)
@@ -275,7 +304,7 @@ def load_playground_env(
     graph_mode: str | None = None,
     vision: bool = False,
     nworld: int = 1,
-):
+) -> tuple[PlaygroundFuncEnv, Any]:
     """Loads a `mujoco_playground` environment with optional overrides.
 
     `nworld` sizes the render context under `vision`, and nothing otherwise.
@@ -334,7 +363,9 @@ TRAINER_ENV_KEYS = frozenset({
 })
 
 
-def _part_columns(parts: Mapping[str, int], reads) -> list[list[int]]:
+def _part_columns(
+    parts: Mapping[str, int], reads: Sequence[str]
+) -> list[list[int]]:
     """The `[start, stop)` ranges the parts named in `reads` cover, in order."""
     unknown = set(reads) - set(parts)
     if unknown or not reads:
@@ -368,8 +399,8 @@ def network_columns(env: Any, cfg_env: Any) -> tuple[list, list]:
 
 def publish_env_shapes(
     cfg_env: DictConfig,
-    actor_columns,
-    critic_columns,
+    actor_columns: Sequence[Sequence[int]],
+    critic_columns: Sequence[Sequence[int]],
     action_size: int,
     pixel_shape: tuple[int, ...] | None = None,
 ) -> None:
@@ -406,14 +437,14 @@ def build_playground_env(
     vision: bool = False,
     max_episode_steps: int | None = None,
     num_threads: int | None = None,
-    randomize: Mapping[str, tuple[float, float]] | None = None,
+    randomize: Mapping[str, Sequence[float]] | None = None,
 ) -> EnvBundle:
     """Instantiates vectorized training and test drivers for `mujoco_playground` tasks.
 
     `randomize` is what `PhysicsRandomization` takes. Only training episodes draw
     their physics: evaluation and playback keep the task's, so scores compare.
     """
-    def load(nworld: int):
+    def load(nworld: int) -> tuple[PlaygroundFuncEnv, Any]:
         return load_playground_env(
             env_name, impl=impl, naconmax=naconmax, njmax=njmax,
             graph_mode=graph_mode, vision=vision, nworld=nworld,

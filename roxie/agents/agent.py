@@ -7,19 +7,36 @@ behind it.
 import abc
 import copy
 import dataclasses
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, Self
 
+import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 from flax import nnx, struct
+from omegaconf import DictConfig
 
 from roxie.agents.hyperparams import OffPolicyHyperparams
-from roxie.agents.utils import greedy_action, make_optimizer, serialize_bound
+from roxie.agents.utils import (
+    Transition,
+    greedy_action,
+    make_optimizer,
+    serialize_bound,
+)
 from roxie.utils.checkpoint import AgentCheckpointer
 from roxie.utils.diagnostics import DiagnosticsTracker
 from roxie.utils.precision import FLOAT
-from roxie.utils.math import init_obs_stats, scale_to_env, update_obs_stats
+from roxie.utils.math import (
+    ObsStats,
+    init_obs_stats,
+    scale_to_env,
+    update_obs_stats,
+)
+
+if TYPE_CHECKING:
+    from roxie.agents.teacher import Teacher
 
 
 class TrainState(nnx.Module):
@@ -51,7 +68,7 @@ class TrainState(nnx.Module):
         buffer_state: Any,
         obs_stats: Any,
         task_weights: Any = None,
-    ):
+    ) -> None:
         self.actor = actor
         self.critic = critic
         self.target_actor = target_actor
@@ -118,14 +135,14 @@ class Agent(abc.ABC):
     def select_action(
         self,
         observation: jnp.ndarray,
-        key=None,
+        key: jax.Array | None = None,
         evaluate: bool = False,
         *,
         actor: Optional[nnx.Module] = None,
-        obs_stats: Any = None,
+        obs_stats: ObsStats | None = None,
         noise_module: Optional[nnx.Module] = None,
         critic: Optional[nnx.Module] = None,
-    ) -> tuple:
+    ) -> tuple[jnp.ndarray, jnp.ndarray | None, dict[str, jnp.ndarray]]:
         """The policy. Returns `(scaled_action, applied_noise, extras)`.
 
         Called bare — `select_action(obs, key)` — it acts off `self.state`. The
@@ -138,7 +155,9 @@ class Agent(abc.ABC):
         `self`.
         """
 
-    def learn(self, agent_rng, n_steps=None):
+    def learn(
+        self, agent_rng: jax.Array, n_steps: int | None = None
+    ) -> tuple[int, jnp.ndarray, jnp.ndarray]:
         """Runs one learning pass of gradient steps, IN PLACE on `self.state`.
 
         Unconditional — the caller gates it with `due_for_update` first.
@@ -174,7 +193,9 @@ class Agent(abc.ABC):
         return steps_taken, output.actor_loss, output.critic_loss
 
     @abc.abstractmethod
-    def _compile_and_run(self, agent_rng, target_steps: int):
+    def _compile_and_run(
+        self, agent_rng: jax.Array, target_steps: int
+    ) -> tuple[int, LearningOutput]:
         """Dispatches to this algorithm's jitted learning pass.
 
         Args:
@@ -190,18 +211,18 @@ class Agent(abc.ABC):
             NotImplementedError: on a play-only baseline.
         """
 
-    def _apply_extra_state(self, extra_state) -> None:
+    def _apply_extra_state(self, extra_state: Any) -> None:
         """Binds back what a learning pass carried outside `TrainState`."""
         raise NotImplementedError(
             f"{type(self).__name__} returned an `extra_state` without an "
             f"`_apply_extra_state` to bind it back."
         )
 
-    def _optimizer_grad_clip(self):
+    def _optimizer_grad_clip(self) -> float | None:
         """The clip the OPTIMIZERS apply; `None` when the agent clips jointly."""
         return None if type(self).joint_grad_clip else self.hp.max_grad_norm
 
-    def _bind_tasks(self, env_task_counts) -> None:
+    def _bind_tasks(self, env_task_counts: Sequence[int] | None) -> None:
         """Records the env's task layout; call before the replay or state.
 
         A multi-task env batches each task's worlds as one contiguous block, in
@@ -214,7 +235,9 @@ class Agent(abc.ABC):
             np.arange(len(self.task_counts)), self.task_counts
         )
 
-    def set_teacher(self, teacher, rl_weight_schedule) -> None:
+    def set_teacher(
+        self, teacher: "Teacher", rl_weight_schedule: optax.Schedule
+    ) -> None:
         """Makes this agent the student of `teacher`.
 
         Its own policy keeps acting, the teacher labels every state it visits,
@@ -238,7 +261,7 @@ class Agent(abc.ABC):
         self.state.rl_weight = jnp.asarray(rl_weight_schedule(0.0), dtype=FLOAT)
         self.rl_weight_schedule = rl_weight_schedule
 
-    def set_task_weights(self, weights) -> None:
+    def set_task_weights(self, weights: Sequence[float] | np.ndarray) -> None:
         """Weights the replay's draws by task from the next learning pass on.
 
         Args:
@@ -271,7 +294,7 @@ class Agent(abc.ABC):
         host = host / host.max()
         self.state.task_weights = jnp.asarray(host / host.sum(), dtype=FLOAT)
 
-    def freeze_acting_norm(self):
+    def freeze_acting_norm(self) -> ObsStats | None:
         """The `ObsStats` acting uses for this chunk, or `None` for `state`'s.
 
         Called by the rollout at every chunk boundary; the host-side half of
@@ -279,7 +302,9 @@ class Agent(abc.ABC):
         """
         return None
 
-    def eval_action(self, observation, actor, obs_stats):
+    def eval_action(
+        self, observation: jnp.ndarray, actor: nnx.Module, obs_stats: ObsStats
+    ) -> jnp.ndarray:
         """The action to score this policy by: deterministic, unexplored.
 
         The actor and the statistics are arguments because the eval is one
@@ -289,8 +314,14 @@ class Agent(abc.ABC):
         action = greedy_action(actor, observation, obs_stats, self.hp)
         return scale_to_env(action, self.action_low, self.action_high)
 
-    def buffer_transitions(self, transition, next_obs, *, state=None,
-                           update_stats=True):
+    def buffer_transitions(
+        self,
+        transition: Transition,
+        next_obs: jnp.ndarray,
+        *,
+        state: TrainState | None = None,
+        update_stats: bool = True,
+    ) -> None:
         """Writes one env-step batch into `state`, IN PLACE.
 
         Args:
@@ -314,7 +345,13 @@ class Agent(abc.ABC):
             obs_batch = jnp.concatenate([transition.observation, next_obs], axis=0)
             state.obs_stats = update_obs_stats(state.obs_stats, obs_batch)
 
-    def absorb_obs_stats(self, observation, next_obs, *, state=None):
+    def absorb_obs_stats(
+        self,
+        observation: jnp.ndarray,
+        next_obs: jnp.ndarray,
+        *,
+        state: TrainState | None = None,
+    ) -> None:
         """Folds a whole BLOCK of stepped observations into `state.obs_stats`.
 
         The bulk sibling of what `buffer_transitions` does per step, for the
@@ -335,7 +372,9 @@ class Agent(abc.ABC):
             stats = update_obs_stats(stats, landed)
         state.obs_stats = update_obs_stats(stats, landed)
 
-    def fill_buffer(self, transitions, next_obs):
+    def fill_buffer(
+        self, transitions: Transition, next_obs: jnp.ndarray
+    ) -> None:
         """Stores a `(T, B, ...)` BLOCK of transitions, one env step per tick.
 
         The bulk sibling of `buffer_transitions`, for the warmup fill: the adds
@@ -359,8 +398,8 @@ class Agent(abc.ABC):
         critic: nnx.Module,
         buffer_state: Any,
         *,
-        actor_optimizer_config: dict = None,
-        critic_optimizer_config: dict = None,
+        actor_optimizer_config: DictConfig | None = None,
+        critic_optimizer_config: DictConfig | None = None,
         target_actor: bool = True,
         target_critic: bool = True,
     ) -> None:
@@ -536,8 +575,8 @@ class Agent(abc.ABC):
         path: str | Path,
         env_obs_size: int,
         env_act_size: int,
-        **config_blocks,
-    ):
+        **config_blocks: DictConfig | None,
+    ) -> Self:
         """Rebuilds an agent from a checkpoint; see `AgentCheckpointer.build`.
 
         The playback entry point, where the checkpoint is the only source of

@@ -1,12 +1,13 @@
 """Maximum a Posteriori Policy Optimization (MPO) agent."""
 
 import functools
-from typing import Any
+from collections.abc import Callable, Sequence
 
 import hydra
 import jax
 import jax.numpy as jnp
 from flax import nnx
+from omegaconf import DictConfig
 
 from roxie.agents.agent import Agent, LearningOutput, TrainState
 from roxie.agents.hyperparams import MPOHyperparams, build_hyperparams
@@ -24,6 +25,7 @@ from roxie.losses.actor_losses import mpo_actor_loss_fn
 from roxie.losses.critic_losses import mpo_critic_loss_fn
 from roxie.models.actors import stochastic_step_fn
 from roxie.utils.math import (
+    ObsStats,
     normalize_obs,
     obs_mean_std,
     scale_to_env,
@@ -46,7 +48,7 @@ class MPODualParams(nnx.Module):
         init_temperature: float = 1.0,
         init_alpha_mean: float = 1.0,
         init_alpha_stddev: float = 1.0,
-    ):
+    ) -> None:
         self.log_temperature = nnx.Param(
             jnp.asarray(inv_softplus(init_temperature), dtype=jnp.float32)
         )
@@ -59,16 +61,18 @@ class MPODualParams(nnx.Module):
 
 
 def _mpo_grad_step(
-    nodes,
+    nodes: tuple[TrainState, MPODualParams, nnx.Optimizer],
     key: jax.Array,
     *,
     hp: MPOHyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
     obs_mean: jnp.ndarray,
     obs_std: jnp.ndarray,
-):
+) -> tuple[
+    jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray], dict[str, jnp.ndarray],
+]:
     """Executes a single MPO gradient step updating policy, critic, and dual parameters."""
     state, dual_params, dual_optimizer = nodes
 
@@ -133,10 +137,10 @@ def _mpo_grad_steps(
     key: jax.Array,
     n_steps: int,
     hp: MPOHyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
-):
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+) -> LearningOutput:
     """Runs one learning pass of MPO gradient steps via `jax.lax.scan`."""
     obs_mean, obs_std = obs_mean_std(state.obs_stats, hp.obs_norm_eps)
 
@@ -187,16 +191,16 @@ class MPO(Agent):
         env_action_size: int,
         action_low: jnp.ndarray,
         action_high: jnp.ndarray,
-        actor_config: dict,
-        critic_config: dict,
-        memory_config: dict,
+        actor_config: DictConfig,
+        critic_config: DictConfig,
+        memory_config: DictConfig,
         *,
-        hyperparams: MPOHyperparams = None,
-        actor_optimizer_config: dict = None,
-        critic_optimizer_config: dict = None,
-        dual_optimizer_config: dict = None,
-        env_task_counts=None,
-    ):
+        hyperparams: MPOHyperparams | DictConfig | None = None,
+        actor_optimizer_config: DictConfig | None = None,
+        critic_optimizer_config: DictConfig | None = None,
+        dual_optimizer_config: DictConfig | None = None,
+        env_task_counts: Sequence[int] | None = None,
+    ) -> None:
         self.hp = build_hyperparams(type(self).hyperparams_cls, hyperparams)
         self._bind_tasks(env_task_counts)
 
@@ -249,14 +253,14 @@ class MPO(Agent):
     def select_action(
         self,
         observation: jnp.ndarray,
-        key: jax.Array = None,
+        key: jax.Array | None = None,
         evaluate: bool = False,
         *,
-        actor: nnx.Module = None,
-        obs_stats: Any = None,
-        noise_module: nnx.Module = None,
-        critic: nnx.Module = None,
-    ) -> tuple[jnp.ndarray, jnp.ndarray, dict]:
+        actor: nnx.Module | None = None,
+        obs_stats: ObsStats | None = None,
+        noise_module: nnx.Module | None = None,
+        critic: nnx.Module | None = None,
+    ) -> tuple[jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray]]:
         """Selects an action given an observation."""
         del noise_module, critic
         if self.hp.normalize_observations:
@@ -278,7 +282,9 @@ class MPO(Agent):
             {},
         )
 
-    def _compile_and_run(self, agent_rng: jax.Array, target_steps: int):
+    def _compile_and_run(
+        self, agent_rng: jax.Array, target_steps: int
+    ) -> tuple[int, LearningOutput]:
         """Runs one fused learning pass to update the agent."""
         return target_steps, _mpo_grad_steps(
             self.state,
@@ -292,7 +298,9 @@ class MPO(Agent):
             self.action_high,
         )
 
-    def _apply_extra_state(self, extra_state) -> None:
+    def _apply_extra_state(
+        self, extra_state: tuple[MPODualParams, nnx.Optimizer]
+    ) -> None:
         self.dual_params, self.dual_optimizer = extra_state
 
     def _export_hyperparams(self) -> dict:

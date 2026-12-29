@@ -52,6 +52,28 @@ who never saw the conversation that produced them, not with coined jargon
 (`_unreturned_reads`). Prefer the plain, obvious construct over a clever one: no
 compiler internals, tracing tricks or private APIs when a direct check will do.
 
+## Type Annotations
+
+**Every function in `roxie/` declares the type of each argument and of what it
+returns**, so a signature can be read without its body. That includes nested
+functions, `*args`/`**kwargs` and `-> None`; only `self`, `cls` and lambdas go
+without.
+
+- Arrays are `jnp.ndarray`, PRNG keys `jax.Array`, host arrays `np.ndarray`. The
+  env layer (`functional.py`, `loader.py`, `vector.py`) writes `jax.Array` for
+  arrays too. A shape goes in the docstring.
+- Name the real class when the body relies on it: `TrainState`, `Transition`,
+  `ObsStats`, `VecState`, and the network a loss calls (`QCritic`, not
+  `nnx.Module`). `Any` is for what really is opaque, such as an env's own
+  `params` or a generic pytree, not for a type that is tedious to look up.
+- A config block reaches an agent's `__init__` as a `DictConfig`, not a `dict`.
+- Write `X | None` and `dict[str, ...]`, not `Optional` and `Dict`. An argument
+  that defaults to `None` says so: `key: jax.Array | None = None`.
+- When importing the class would be circular, import it under `TYPE_CHECKING`
+  and quote the whole annotation: `"Agent | None"`, since `"Agent" | None` fails
+  at import.
+- Nothing checks these in CI, so a changed signature is yours to keep true.
+
 ## Docstrings and Comments
 
 **Docstrings are Google-style**, per section 3.8 of the style guide linked

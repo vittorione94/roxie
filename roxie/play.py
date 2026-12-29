@@ -127,7 +127,7 @@ class _Controls:
         task_changed: whether `task` changed since the window opened on it.
     """
 
-    def __init__(self, tasks: tuple[str | None, ...], task: int):
+    def __init__(self, tasks: tuple[str | None, ...], task: int) -> None:
         self.tasks = tasks
         self.task = task
         self.paused = False
@@ -155,7 +155,7 @@ class _Controls:
 class _PixelWindow:
     """A window showing the image at the front of each observation."""
 
-    def __init__(self, pixel_shape: tuple[int, ...]):
+    def __init__(self, pixel_shape: tuple[int, ...]) -> None:
         self._shape = tuple(pixel_shape)
         self._size = math.prod(self._shape)
         self._panels = _PIXEL_PANELS.get(self._shape[-1])
@@ -186,7 +186,7 @@ class _PixelWindow:
         self._fig.tight_layout()
         plt.show(block=False)
 
-    def show(self, obs) -> None:
+    def show(self, obs: jnp.ndarray) -> None:
         """Draws the image part of a flat observation."""
         if not plt.fignum_exists(self._fig.number):
             return
@@ -247,7 +247,7 @@ def _enable_compile_cache() -> None:
     jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
 
 
-def _write_state_data(state, **fields):
+def _write_state_data(state: Any, **fields: np.ndarray) -> Any:
     """Updates physics buffers on native MjData or MJX Data state instances."""
     data = state.data
     if isinstance(data, mujoco.MjData):
@@ -366,7 +366,7 @@ def _replay(
         The key to carry on with.
     """
 
-    def show(state):
+    def show(state: Any) -> None:
         """Synchronizes environment state into the visualizer MjData buffer."""
         ghost, data = world.ghost, world.data
         if ghost is not None:

@@ -2,22 +2,34 @@
 
 import functools
 import time
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import Any, Self
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import struct
+from flax import nnx, struct
 
+from roxie.agents.agent import Agent, TrainState
+from roxie.agents.teacher import Teacher
 from roxie.agents.utils import Transition
 from roxie.environment.functional import space_size
-from roxie.environment.vector import UNCAPPED_EVAL_STEPS
+from roxie.environment.multitask import MultiTaskEnv
+from roxie.environment.vector import (
+    UNCAPPED_EVAL_STEPS,
+    JaxVectorEnv,
+    Timestep,
+    VecState,
+)
+from roxie.utils.math import ObsStats
 from roxie.utils.precision import FLOAT
+
+VectorEnv = JaxVectorEnv | MultiTaskEnv
 
 _EVAL_SEED = 12345
 
 
-def timed(fn, *args, label="", **kwargs):
+def timed(fn: Callable, *args: Any, label: str = "", **kwargs: Any) -> Any:
     """Run `fn`, blocking on its output, and print how long the compile took."""
     print(f"Compiling {label}...", flush=True)
     t0 = time.time()
@@ -39,12 +51,12 @@ class RolloutState:
     reset_pool: Any = None
 
     @property
-    def obs(self):
+    def obs(self) -> jnp.ndarray:
         """The observation the next action is selected from."""
         return self.env.obs
 
 
-def fresh_tally(num_envs):
+def fresh_tally(num_envs: int) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Zeroed in-flight per-env episode counters, as `(scores, lengths)`."""
     return (
         jnp.zeros(num_envs, dtype=FLOAT),
@@ -52,7 +64,9 @@ def fresh_tally(num_envs):
     )
 
 
-def finished_episodes(scores, lengths, done):
+def finished_episodes(
+    scores: jnp.ndarray, lengths: jnp.ndarray, done: jnp.ndarray
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """This step's completed episodes, masked: `(ep_ret, ep_len, done_f)`."""
     done_f = done.astype(jnp.float32)
     return scores * done_f, lengths.astype(jnp.float32) * done_f, done_f
@@ -79,7 +93,7 @@ class ChunkSums:
     task_count: Any = None
 
     @classmethod
-    def zeros(cls, metric_keys, num_tasks=0):
+    def zeros(cls, metric_keys: Iterable[str], num_tasks: int = 0) -> Self:
         """An empty accumulator, keyed for the metrics this env reports."""
         zero = jnp.zeros((), FLOAT)
         per_task = jnp.zeros((num_tasks,), FLOAT) if num_tasks else None
@@ -90,8 +104,16 @@ class ChunkSums:
         )
 
     @classmethod
-    def from_chunk(cls, ep_ret, ep_len, done_f, noise, metrics, n_steps,
-                   task_hot=None):
+    def from_chunk(
+        cls,
+        ep_ret: jnp.ndarray,
+        ep_len: jnp.ndarray,
+        done_f: jnp.ndarray,
+        noise: jnp.ndarray,
+        metrics: dict[str, jnp.ndarray],
+        n_steps: int,
+        task_hot: np.ndarray | None = None,
+    ) -> Self:
         """Reduces one chunk, in a single pass per key.
 
         Every argument arrives stacked over the chunk's time axis, `(T, ...)`,
@@ -101,10 +123,10 @@ class ChunkSums:
         Returns:
             The chunk's `ChunkSums`.
         """
-        def per_step_mean(x):
+        def per_step_mean(x: jnp.ndarray) -> jnp.ndarray:
             return jnp.mean(x.reshape(n_steps, -1), axis=1)
 
-        def per_task(x):
+        def per_task(x: jnp.ndarray) -> jnp.ndarray:
             # HIGHEST: a sum of returns, not an activation.
             return jnp.einsum(
                 "n,nk->k", jnp.sum(x, axis=0), task_hot,
@@ -124,13 +146,13 @@ class ChunkSums:
             task_count=None if task_hot is None else per_task(done_f),
         )
 
-    def __add__(self, other):
+    def __add__(self, other: Self) -> Self:
         """Fold another chunk in, leaf by leaf. Both carry the same metric keys
         — `zeros` is built from the same `metric_keys` the chunk reports."""
         return jax.tree.map(jnp.add, self, other)
 
 
-def task_one_hot(environment):
+def task_one_hot(environment: VectorEnv) -> np.ndarray | None:
     """The static `(N, K)` world-to-task one-hot of a multi-task env, or None."""
     task_ids = getattr(environment, "task_ids", None)
     if task_ids is None:
@@ -138,7 +160,13 @@ def task_one_hot(environment):
     return np.eye(len(environment.task_names), dtype=np.float32)[task_ids]
 
 
-def teacher_action(teacher, environment, state, key, params):
+def teacher_action(
+    teacher: Teacher | None,
+    environment: VectorEnv,
+    state: VecState,
+    key: jax.Array,
+    params: Any,
+) -> jnp.ndarray | None:
     """The teacher's action for every world's current state; None without one."""
     if teacher is None:
         return None
@@ -148,8 +176,16 @@ def teacher_action(teacher, environment, state, key, params):
     ))
 
 
-def chunk_step(carry, _, *, environment, reset_pool, agent, acting_stats,
-               metric_keys):
+def chunk_step(
+    carry: tuple,
+    _: None,
+    *,
+    environment: VectorEnv,
+    reset_pool: VecState,
+    agent: Agent,
+    acting_stats: ObsStats,
+    metric_keys: tuple[str, ...],
+) -> tuple[tuple, tuple]:
     """Runs one environment step of the fused chunk: act, advance, buffer, tally.
 
     Args:
@@ -207,7 +243,13 @@ def chunk_step(carry, _, *, environment, reset_pool, agent, acting_stats,
 
 
 @functools.partial(jax.jit, static_argnames=("environment", "num_envs"))
-def reset_envs(key, params=None, *, environment, num_envs=None):
+def reset_envs(
+    key: jax.Array,
+    params: Any = None,
+    *,
+    environment: VectorEnv,
+    num_envs: int | None = None,
+) -> VecState:
     """Fresh episodes for `num_envs` worlds (default: the env's own count).
 
     Parameterized by WHICH env, so it is a function rather than a method: the
@@ -218,7 +260,14 @@ def reset_envs(key, params=None, *, environment, num_envs=None):
     return environment.reset(key, params, num_envs=num_envs)[0]
 
 
-def advance(environment, state, action, key, reset_pool, params):
+def advance(
+    environment: VectorEnv,
+    state: VecState,
+    action: jnp.ndarray,
+    key: jax.Array,
+    reset_pool: VecState | None,
+    params: Any,
+) -> tuple[VecState, Timestep, Any]:
     """Steps the envs and folds the outcome into their `params`.
 
     `FuncEnv.observe_params` is a no-op by default, so an env that does not
@@ -236,7 +285,13 @@ def advance(environment, state, action, key, reset_pool, params):
 
 
 @functools.partial(jax.jit, static_argnames=("environment",))
-def step_envs(rstate, actions, key, *, environment):
+def step_envs(
+    rstate: RolloutState,
+    actions: jnp.ndarray,
+    key: jax.Array,
+    *,
+    environment: VectorEnv,
+) -> tuple[RolloutState, jnp.ndarray, Timestep]:
     """Advances the environments one step, with the env's own `params` update.
 
     Returns:
@@ -254,8 +309,18 @@ def step_envs(rstate, actions, key, *, environment):
                      "unroll"),
     donate_argnums=(0, 1),
 )
-def collect_chunk(train_state, noise_module, rstate, frozen_stats, *,
-                  environment, agent, n_steps, metric_keys, unroll):
+def collect_chunk(
+    train_state: TrainState,
+    noise_module: nnx.Module | None,
+    rstate: RolloutState,
+    frozen_stats: ObsStats | None,
+    *,
+    environment: VectorEnv,
+    agent: Agent,
+    n_steps: int,
+    metric_keys: tuple[str, ...],
+    unroll: int,
+) -> tuple[TrainState, nnx.Module | None, RolloutState, ChunkSums]:
     """Fuses acting, physics, buffering and scoring into a single JAX scan.
 
     `chunk_step` holds the per-step work and the carry; this holds what the
@@ -304,8 +369,15 @@ def collect_chunk(train_state, noise_module, rstate, frozen_stats, *,
     jax.jit,
     static_argnames=("environment", "num_envs", "action_size", "iters"),
 )
-def roll_random_actions(rstate, teacher=None, *, environment, num_envs,
-                        action_size, iters):
+def roll_random_actions(
+    rstate: RolloutState,
+    teacher: Teacher | None = None,
+    *,
+    environment: VectorEnv,
+    num_envs: int,
+    action_size: int,
+    iters: int,
+) -> tuple[RolloutState, Transition, jnp.ndarray]:
     """Rolls uniform-action warmup steps, as one `(T, B, ...)` block.
 
     A `teacher` labels them as it labels the student's own steps.
@@ -318,7 +390,9 @@ def roll_random_actions(rstate, teacher=None, *, environment, num_envs,
     low = jnp.asarray(space.low, jnp.float32)
     high = jnp.asarray(space.high, jnp.float32)
 
-    def body(carry, _):
+    def body(
+        carry: tuple[VecState, jax.Array], _: None
+    ) -> tuple[tuple[VecState, jax.Array], tuple[Transition, jnp.ndarray]]:
         state, rng = carry
         rng, act_key, step_key = jax.random.split(rng, 3)
         u = jax.random.uniform(
@@ -354,7 +428,15 @@ def roll_random_actions(rstate, teacher=None, *, environment, num_envs,
     jax.jit,
     static_argnames=("environment", "agent", "max_steps"),
 )
-def evaluate_policy(actor, obs_stats, state, *, environment, agent, max_steps):
+def evaluate_policy(
+    actor: nnx.Module,
+    obs_stats: ObsStats,
+    state: VecState,
+    *,
+    environment: VectorEnv,
+    agent: Agent,
+    max_steps: int,
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Rolls the eval environments to their own ends, scoring as they go.
 
     Args:
@@ -373,11 +455,11 @@ def evaluate_policy(actor, obs_stats, state, *, environment, agent, max_steps):
     # Fixed, like the pinned draw: two evals of the same weights must agree.
     eval_key = jax.random.PRNGKey(0)
 
-    def cond(carry):
+    def cond(carry: tuple) -> jnp.ndarray:
         i, _state, dones, _scores, _lengths = carry
         return (i < max_steps) & (~jnp.all(dones))
 
-    def body(carry):
+    def body(carry: tuple) -> tuple:
         i, state, dones, scores, lengths = carry
         action = agent.eval_action(state.obs, actor, obs_stats)
         # No reset pool, so no auto-reset: finished worlds are masked instead.
@@ -422,7 +504,13 @@ class Rollout:
 
     _frozen = False
 
-    def __init__(self, environment, test_environment, num_envs, metric_keys):
+    def __init__(
+        self,
+        environment: VectorEnv,
+        test_environment: VectorEnv | None,
+        num_envs: int,
+        metric_keys: Iterable[str],
+    ) -> None:
         self.environment = environment
         self.test_environment = test_environment
         self.num_envs = int(num_envs)
@@ -431,7 +519,7 @@ class Rollout:
         self.task_names = tuple(getattr(environment, "task_names", ()))
         self._frozen = True
 
-    def __setattr__(self, name, value):
+    def __setattr__(self, name: str, value: Any) -> None:
         # `metric_keys` and `num_envs` feed static jit arguments: a later write
         # would silently reuse a stale compilation.
         if self._frozen:
@@ -442,7 +530,9 @@ class Rollout:
         object.__setattr__(self, name, value)
 
     @classmethod
-    def _probe(cls, environment, num_envs, rng):
+    def _probe(
+        cls, environment: VectorEnv, num_envs: int, rng: jax.Array
+    ) -> tuple[RolloutState, tuple[str, ...]]:
         """Compiles every env program the loop will dispatch, then resets.
 
         Doing it upfront keeps first-iteration compiles out of the throughput
@@ -454,7 +544,7 @@ class Rollout:
         # Traced, so refreshing it each epoch does not recompile.
         params = environment.func_env.init_params()
 
-        def reset(n, key):
+        def reset(n: int, key: jax.Array) -> VecState:
             return reset_envs(key, params, environment=environment, num_envs=n)
 
         state = timed(reset, num_envs, reset_key, label="reset")
@@ -478,12 +568,12 @@ class Rollout:
         rng, key = jax.random.split(rng)
         return rstate.replace(env=reset(num_envs, key), rng=rng), metric_keys
 
-    def reset_test(self):
+    def reset_test(self) -> VecState:
         return reset_envs(
             jax.random.PRNGKey(_EVAL_SEED), environment=self.test_environment,
         )
 
-    def epoch_refresh(self, rstate):
+    def epoch_refresh(self, rstate: RolloutState) -> tuple[RolloutState, bool]:
         """Let the env refresh itself, then regenerate the reset pool (fresh
         random starts for auto-reset) from the refreshed `params`.
 
@@ -506,17 +596,27 @@ class Rollout:
             rstate = rstate.replace(rng=rng, env=reset(reset_key))
         return rstate, invalidated
 
-    def reset_tally(self, rstate):
+    def reset_tally(self, rstate: RolloutState) -> RolloutState:
         """`rstate` with the in-flight per-env episode counters dropped."""
         scores, lengths = fresh_tally(self.num_envs)
         return rstate.replace(scores=scores, lengths=lengths)
 
-    def step(self, rstate, actions, key):
+    def step(
+        self, rstate: RolloutState, actions: jnp.ndarray, key: jax.Array
+    ) -> tuple[RolloutState, jnp.ndarray, Timestep]:
         """Advances the envs one step. See `step_envs`."""
         return step_envs(rstate, actions, key, environment=self.environment)
 
-    def collect(self, train_state, noise_module, rstate, frozen_stats, *,
-                agent, n_steps):
+    def collect(
+        self,
+        train_state: TrainState,
+        noise_module: nnx.Module | None,
+        rstate: RolloutState,
+        frozen_stats: ObsStats | None,
+        *,
+        agent: Agent,
+        n_steps: int,
+    ) -> tuple[TrainState, nnx.Module | None, RolloutState, ChunkSums]:
         """Collects one chunk. See `collect_chunk`, which this only binds."""
         return collect_chunk(
             train_state, noise_module, rstate, frozen_stats,
@@ -527,7 +627,14 @@ class Rollout:
             unroll=max(1, min(self.scan_unroll, n_steps)),
         )
 
-    def evaluate(self, actor, obs_stats, state, *, agent):
+    def evaluate(
+        self,
+        actor: nnx.Module,
+        obs_stats: ObsStats,
+        state: VecState,
+        *,
+        agent: Agent,
+    ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
         """Runs the held-out eval. See `evaluate_policy`."""
         return evaluate_policy(
             actor, obs_stats, state, environment=self.test_environment,
@@ -537,7 +644,9 @@ class Rollout:
             ),
         )
 
-    def warmup(self, agent, rstate, iters):
+    def warmup(
+        self, agent: Agent, rstate: RolloutState, iters: int
+    ) -> tuple[RolloutState, int]:
         """Rolls `iters` random-action steps into the agent's replay buffer."""
         print(f"Rolling {iters} warmup iters (compiles on the first)...",
               flush=True)
@@ -559,7 +668,12 @@ class Rollout:
         return rstate, int(jnp.sum(transitions.terminal | transitions.truncation))
 
 
-def build_rollout(environment, test_environment, num_envs, rng):
+def build_rollout(
+    environment: VectorEnv,
+    test_environment: VectorEnv | None,
+    num_envs: int,
+    rng: jax.Array,
+) -> tuple[Rollout, RolloutState]:
     """Probes the environment, then builds the rollout for it.
 
     The probe runs first and its results are construction arguments, so the

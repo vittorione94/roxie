@@ -1,6 +1,7 @@
 """The frozen policy a student imitates, read from another run's checkpoint."""
 
 import dataclasses
+from pathlib import Path
 from typing import Any
 
 import jax.numpy as jnp
@@ -33,7 +34,13 @@ class Teacher(nnx.Module):
 
     obs_stats: Any = nnx.data()
 
-    def __init__(self, actor, obs_stats, hp, obs_size: int):
+    def __init__(
+        self,
+        actor: nnx.Module,
+        obs_stats: ObsStats,
+        hp: AgentHyperparams,
+        obs_size: int,
+    ) -> None:
         self.actor = actor
         self.obs_stats = obs_stats
         self.hp = hp
@@ -50,7 +57,12 @@ class Teacher(nnx.Module):
         return greedy_action(self.actor, observation, self.obs_stats, self.hp)
 
 
-def load_teacher(path, action_low, action_high, pixel_shape=None) -> Teacher:
+def load_teacher(
+    path: str | Path,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+    pixel_shape: tuple[int, ...] | None = None,
+) -> Teacher:
     """Restores the policy of a finished run, without its critic or replay.
 
     Args:

@@ -1,9 +1,13 @@
 import jax
 import jax.numpy as jnp
+import pytest
+from flax import nnx
 
 from roxie.exploration.noisy import (
+    AdaptiveNoise,
     GaussianNoise,
     OrnsteinUhlenbeckNoise,
+    ParameterNoise,
 )
 from roxie.exploration.schedulers import (
     ConstantSchedule,
@@ -99,3 +103,43 @@ class TestOrnsteinUhlenbeckNoise:
         assert hp["name"] == "Ornstein-Uhlenbeck"
         assert hp["theta"] == 0.2
         assert hp["mu"] == 0.1
+
+
+class TestAdaptiveNoise:
+    @pytest.mark.parametrize("num_envs", [4, 32])
+    def test_scale_steers_action_variance_inside_a_scan(self, rng_key, num_envs):
+        """Acting runs it in a compiled scan, one action per env, whether the
+        envs are fewer or more than the history holds."""
+        noise = AdaptiveNoise(action_shape=(3,), window_size=16)
+        still = jnp.zeros((num_envs, 3), dtype=jnp.float32)
+        spread = still.at[::2].set(1.0)
+
+        @nnx.jit
+        def act(noise, actions):
+            return nnx.scan(
+                lambda noise, key: (noise, noise.add_noise(actions, key)),
+            )(noise, jax.random.split(rng_key, 50))[1]
+
+        noisy = act(noise, still)
+        assert not jnp.allclose(noisy[-1, 0], noisy[-1, 1])
+        assert noise.step_count.get_value() == 50 * num_envs
+        raised = noise.adaptive_scale.get_value()
+        assert raised > 1.0
+
+        act(noise, spread)
+        assert noise.adaptive_scale.get_value() < raised
+
+
+class TestParameterNoise:
+    def test_perturbs_a_copy_of_every_parameter(self, rng_key):
+        model = nnx.Linear(3, 2, rngs=nnx.Rngs(0))
+        before = jax.tree.map(jnp.copy, nnx.state(model, nnx.Param))
+        perturbed = ParameterNoise().perturb_parameters(model, rng_key)
+
+        for old, kept, new in zip(
+            jax.tree.leaves(before),
+            jax.tree.leaves(nnx.state(model, nnx.Param)),
+            jax.tree.leaves(nnx.state(perturbed, nnx.Param)),
+        ):
+            assert jnp.array_equal(old, kept)
+            assert not jnp.any(old == new)

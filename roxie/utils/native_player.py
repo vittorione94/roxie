@@ -27,7 +27,7 @@ _NO_CONTACT_DIST = 1e10
 class _CPhysics:
     """One model's C MuJoCo, called from inside a jitted task as a pure function."""
 
-    def __init__(self, model: mujoco.MjModel, mjx_model: Any):
+    def __init__(self, model: mujoco.MjModel, mjx_model: Any) -> None:
         self._model = model
         # Kept alive: `_C_PHYSICS` is keyed by its id, reused once freed.
         self._mjx_model = mjx_model
@@ -51,7 +51,13 @@ class _CPhysics:
                 fields[field.name] = value
         return fields
 
-    def _read_contacts(self, specs, efc_spec, dims, addresses):
+    def _read_contacts(
+        self,
+        specs: dict[str, jax.ShapeDtypeStruct],
+        efc_spec: jax.ShapeDtypeStruct,
+        dims: np.ndarray,
+        addresses: np.ndarray,
+    ) -> tuple[dict[str, np.ndarray], np.ndarray]:
         """This step's contacts and their forces, in MJX's fixed contact layout.
 
         The way `mjx.put_data` places them: `dim` and `efc_address` are static in
@@ -106,7 +112,15 @@ class _CPhysics:
             )
         return contacts, efc_force
 
-    def _advance(self, state, ctrl, substeps, specs, dims, addresses):
+    def _advance(
+        self,
+        state: dict[str, jax.Array],
+        ctrl: jax.Array | None,
+        substeps: int,
+        specs: dict[str, Any],
+        dims: np.ndarray,
+        addresses: np.ndarray,
+    ) -> dict[str, Any]:
         data = self._data
         for name, value in state.items():
             if name == "time":
@@ -120,7 +134,9 @@ class _CPhysics:
         else:
             mujoco.mj_forward(self._model, data)
 
-        def read(group):
+        def read(
+            group: dict[str, jax.ShapeDtypeStruct]
+        ) -> dict[str, np.ndarray]:
             return {
                 name: np.asarray(getattr(data, name), dtype=spec.dtype).reshape(spec.shape)
                 for name, spec in group.items()
@@ -140,7 +156,7 @@ class _CPhysics:
         """Returns `data` after `substeps` steps, or after a forward pass if zero."""
         impl = data._impl
 
-        def spec_of(value):
+        def spec_of(value: jax.Array) -> jax.ShapeDtypeStruct:
             return jax.ShapeDtypeStruct(value.shape, value.dtype)
 
         results = self._shared_fields(data)
@@ -191,15 +207,17 @@ def _route_mjx_to_c() -> None:
         return
     mjx_forward, mjx_step, env_step = mjx.forward, mjx.step, mjx_env.step
 
-    def forward(model, data):
+    def forward(model: mjx.Model, data: mjx.Data) -> mjx.Data:
         physics = _C_PHYSICS.get(id(model))
         return physics.call(data, None, 0) if physics else mjx_forward(model, data)
 
-    def step(model, data):
+    def step(model: mjx.Model, data: mjx.Data) -> mjx.Data:
         physics = _C_PHYSICS.get(id(model))
         return physics.call(data, None, 1) if physics else mjx_step(model, data)
 
-    def substeps(model, data, action, n_substeps=1):
+    def substeps(
+        model: mjx.Model, data: mjx.Data, action: jax.Array, n_substeps: int = 1
+    ) -> mjx.Data:
         physics = _C_PHYSICS.get(id(model))
         if physics is None:
             return env_step(model, data, action, n_substeps)
@@ -221,7 +239,7 @@ class CPhysicsPlayer:
         step: advances the state by one action.
     """
 
-    def __init__(self, func_env: Any):
+    def __init__(self, func_env: Any) -> None:
         env = func_env.env
         _route_mjx_to_c()
         _C_PHYSICS[id(env.mjx_model)] = _CPhysics(env.mj_model, env.mjx_model)
