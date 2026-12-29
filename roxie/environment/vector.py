@@ -20,6 +20,7 @@ from jax.experimental import io_callback
 from mujoco import batch
 from mujoco_playground._src import mjx_env
 
+from roxie.environment.functional import space_size
 from roxie.utils.precision import FLOAT
 
 
@@ -82,7 +83,19 @@ class JaxVectorEnv:
         self.single_observation_space = func_env.observation_space
         self.single_action_space = func_env.action_space
         self.pixel_shape = getattr(func_env, "pixel_shape", None)
-        self.privileged_size = getattr(func_env, "privileged_size", 0)
+        width = space_size(func_env.observation_space)
+        self.observation_parts = dict(
+            getattr(func_env, "observation_parts", None) or {"state": width}
+        )
+        if sum(self.observation_parts.values()) != width:
+            raise ValueError(
+                f"observation_parts={self.observation_parts} do not add up to "
+                f"the observation's {width} columns"
+            )
+        self.actor_reads, self.critic_reads = (
+            tuple(getattr(func_env, name, None) or self.observation_parts)
+            for name in ("actor_reads", "critic_reads")
+        )
         self.metadata = dict(getattr(func_env, "metadata", {}) or {})
 
         self._v_initial = jax.vmap(func_env.initial, in_axes=(0, None))

@@ -471,7 +471,12 @@ class Agent(abc.ABC):
             # Per-actuator lists, not just the first actuator's bounds.
             "action_low": serialize_bound(self.action_low),
             "action_high": serialize_bound(self.action_high),
-            "actor_obs_size": self.state.actor.in_features,
+            # What replaying or imitating this policy sizes its networks by.
+            "actor_columns": [list(c) for c in self.state.actor.columns],
+            "critic_columns": [
+                list(c) for c in
+                getattr(self.state.critic, "critic1", self.state.critic).columns
+            ],
             # What `Agent.load` needs to size per-task statistics again.
             **({} if self.task_counts is None
                else {"task_counts": list(self.task_counts)}),

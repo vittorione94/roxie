@@ -26,6 +26,7 @@ from roxie.environment import functional
 from roxie.environment.loader import (
     PlaygroundFuncEnv,
     load_playground_env,
+    network_columns,
     publish_env_shapes,
 )
 from roxie.environment.vector import JaxVectorEnv
@@ -266,7 +267,8 @@ def test_every_network_block_reads_the_vision_group(path):
     blind under `/vision: cnn` while the rest of the agent sees — silently."""
     root = OmegaConf.create({
         "env": {"obs_size": OBS, "critic_obs_size": OBS, "action_size": 3,
-                "obs_action_size": OBS + 3, "parallel_envs": 2},
+                "obs_action_size": OBS + 3, "parallel_envs": 2,
+                "actor_columns": [[0, OBS]], "critic_columns": [[0, OBS]]},
         "agent": OmegaConf.load(path),
     })
     blind = OmegaConf.to_container(root.agent, resolve=True)
@@ -316,7 +318,7 @@ def test_the_pixel_launchable_composes():
         )
 
     assert cfg.env.vision is True
-    publish_env_shapes(cfg.env, OBS, 3, pixel_shape=PIXELS)
+    publish_env_shapes(cfg.env, [[0, OBS]], [[0, OBS]], 3, pixel_shape=PIXELS)
     resolved = OmegaConf.to_container(cfg.agent, resolve=True)
     blocks = list(_network_blocks(resolved))
     assert len(blocks) == 3
@@ -379,22 +381,52 @@ def test_a_rendering_env_is_sized_per_world():
 
 @pytest.mark.parametrize("extra, match", [
     ({"pixels/view_1": (4, 4, 2)}, "exactly one"),
-    # An asymmetric task's critic-only group must not reach the actor.
-    ({"privileged_state": (5,)}, "privileged_state"),
+    # Nothing says whether an actor may see a group of another name.
+    ({"contacts": (5,)}, "contacts"),
 ])
-def test_a_dict_observation_beyond_one_camera_and_state_is_refused(extra, match):
+def test_a_dict_observation_beyond_the_known_groups_is_refused(extra, match):
     env = _DictObsEnv()
     env.observation_size = {**env.observation_size, **extra}
     with pytest.raises(ValueError, match=match):
         PlaygroundFuncEnv(env, "warp")
 
 
+def test_upstreams_privileged_state_is_the_critics():
+    """As playground's own robot configs have it, on state and on pixels."""
+    env = _DictObsEnv()
+    env.observation_size = {"state": (3,), "privileged_state": (5,)}
+    robot = JaxVectorEnv(PlaygroundFuncEnv(env, "jax"), 2)
+    # Sorted, so the critic's group comes first.
+    assert network_columns(robot, {}) == ([[5, 8]], [[0, 5]])
+    assert network_columns(robot, {"critic_reads": ["state"]})[1] == [[5, 8]]
+    with pytest.raises(ValueError, match="cannot read"):
+        network_columns(robot, {"actor_reads": ["states"]})
+
+    env.observation_size = {"pixels/view_0": (4, 4, 2), "privileged_state": (5,)}
+    camera = JaxVectorEnv(PlaygroundFuncEnv(env, "warp"), 2)
+    assert network_columns(camera, {}) == ([[0, 32]], [[32, 37]])
+
+
+def test_a_critic_that_leaves_the_image_out_gets_no_encoder():
+    size = math.prod(PIXELS)
+    agent = harness.build(
+        "sac", vision=VISION, obs_size=OBS, actor_columns=[[0, size]],
+        critic_columns=[[size, OBS]],
+    )
+    assert isinstance(agent.state.actor.encoder, PixelEncoder)
+    assert agent.state.critic.critic1.encoder is None
+    harness.drive(agent, harness.WARMUP_ITERS, jax.random.PRNGKey(0),
+                  _obs(jax.random.PRNGKey(1), lead=(harness.ENVS,)))
+    _, actor_loss, critic_loss = agent.learn(jax.random.PRNGKey(2))
+    assert np.isfinite(float(actor_loss)) and np.isfinite(float(critic_loss))
+
+
 def test_envs_without_pixels_publish_none():
     assert functional.FuncEnv.pixel_shape is None
     cfg = OmegaConf.create({})
-    publish_env_shapes(cfg, 8, 3)
+    publish_env_shapes(cfg, [[0, 8]], [[0, 8]], 3)
     assert cfg.pixel_shape is None
-    publish_env_shapes(cfg, OBS, 3, pixel_shape=PIXELS)
+    publish_env_shapes(cfg, [[0, OBS]], [[0, OBS]], 3, pixel_shape=PIXELS)
     assert cfg.pixel_shape == list(PIXELS)
 
 

@@ -25,6 +25,7 @@ from roxie.environment import functional
 from roxie.environment.loader import (
     EnvBundle,
     build_playground_env,
+    network_columns,
     requested_impl,
     task_blocks,
     uses_batch,
@@ -109,7 +110,7 @@ def test_world_split_refuses_what_it_cannot_honour():
 
 
 def test_layout_pads_to_the_widest_task_and_appends_the_one_hot():
-    layout = TaskLayout(("a", "b"), (1, 2), (2, 3))
+    layout = TaskLayout(("a", "b"), (1, 2), ({"state": 2}, {"state": 3}))
     obs = layout.compose([np.ones((1, 2), np.float32),
                           np.full((2, 3), 2.0, np.float32)])
     assert obs.shape == (3, 3 + 2)
@@ -155,11 +156,39 @@ def test_tasks_must_share_an_action_space():
         )
 
 
-def test_tasks_cannot_end_in_critic_only_columns():
-    env = JaxVectorEnv(CounterEnv(), 2)
-    env.privileged_size = 1
-    with pytest.raises(ValueError, match="only the critic reads"):
-        MultiTaskEnv({"a": env})
+def _with_parts(parts, actor_reads, critic_reads):
+    func_env = WideCounter(sum(parts.values()))
+    func_env.observation_parts = parts
+    func_env.actor_reads, func_env.critic_reads = actor_reads, critic_reads
+    return JaxVectorEnv(func_env, 1)
+
+
+def test_each_part_is_padded_on_its_own_and_keeps_its_readers():
+    """A task's parts may come in another order, and some may be missing."""
+    robot = _with_parts({"state": 2, "privileged_state": 3},
+                        ("state",), ("privileged_state",))
+    other = _with_parts({"privileged_state": 1, "state": 3},
+                        ("state",), ("privileged_state",))
+    flat = _with_parts({"state": 1}, None, None)
+    env = MultiTaskEnv({"robot": robot, "other": other, "flat": flat})
+
+    obs = env.layout.compose([
+        jnp.array([[1.0, 2.0, 3.0, 4.0, 5.0]]), jnp.array([[6.0, 7.0, 8.0, 9.0]]),
+        jnp.array([[10.0]]),
+    ])
+    np.testing.assert_array_equal(obs, [
+        [1, 2, 0, 3, 4, 5, 1, 0, 0],
+        [7, 8, 9, 6, 0, 0, 0, 1, 0],
+        [10, 0, 0, 0, 0, 0, 0, 0, 1],
+    ])
+    assert network_columns(env, {}) == ([[0, 3], [6, 9]], [[0, 9]])
+
+
+def test_no_task_shows_the_actor_what_another_hides():
+    hides = _with_parts({"state": 1, "mass": 1}, ("state",), None)
+    shows = _with_parts({"state": 1, "mass": 1}, None, None)
+    with pytest.raises(ValueError, match="keeps .*mass"):
+        MultiTaskEnv({"a": hides, "b": shows})
 
 
 def test_weights_must_name_known_tasks():
@@ -307,7 +336,7 @@ def test_humanoid_launchable_composes_the_three_tasks_on_warp():
 
 def _two_task_batch():
     rng = np.random.default_rng(1)
-    layout = TaskLayout(("a", "b"), (300, 300), (3, 5))
+    layout = TaskLayout(("a", "b"), (300, 300), ({"state": 3}, {"state": 5}))
     parts = [rng.normal(5.0, 3.0, size=(300, 3)),
              rng.normal(-2.0, 0.5, size=(300, 5))]
     return layout.compose([p.astype(np.float32) for p in parts])
@@ -351,7 +380,7 @@ def test_single_task_statistics_are_the_one_row_case():
 
 def _filled_replay(n_step, counts=(2, 2, 4, 8), steps=50, slots=512):
     """A replay of `slots` steps per world, `steps` added; column 0 is the step."""
-    layout = TaskLayout("abcd", counts, (3,) * len(counts))
+    layout = TaskLayout("abcd", counts, ({"state": 3},) * len(counts))
     n, k = sum(counts), len(counts)
     memory = OmegaConf.create({
         "_target_": "flashbax.buffers.make_flat_buffer",
@@ -447,7 +476,8 @@ def _sac_block():
 def _sac(env):
     cfg = OmegaConf.create({
         "env": {"parallel_envs": env.num_envs, "obs_size": 6, "action_size": 1,
-                "obs_action_size": 7},
+                "obs_action_size": 7, "actor_columns": [[0, 6]],
+                "critic_columns": [[0, 6]]},
         "agent": _sac_block(),
     }).agent
     return build_agent(
@@ -655,11 +685,11 @@ def test_the_backend_banner_prints_once_however_many_tasks(tmp_path, capsys):
 
 def test_the_task_layout_reads_only_the_checkpoint_metadata(tmp_path):
     from roxie.utils.checkpoint import read_checkpoint
-    from roxie.utils.playback import _task_layout
 
-    checkpoint = _saved_multi_task_run(tmp_path)
-    assert list(read_checkpoint(Path(checkpoint), only=("metadata",))) == ["metadata"]
-    assert _task_layout(checkpoint) == (2, 4, (2, 4))
+    saved = read_checkpoint(
+        Path(_saved_multi_task_run(tmp_path)), only=("metadata",))
+    assert list(saved) == ["metadata"]
+    assert saved["metadata"]["task_columns"] == [[[0, 2]], [[0, 4]]]
 
 
 def test_a_task_whose_replay_width_changed_is_refused(tmp_path):
@@ -691,7 +721,7 @@ def test_a_resume_that_reorders_or_rewidens_the_tasks_is_refused(tmp_path):
     from roxie.utils.trainer import check_resumed_tasks
 
     checkpoint = _saved_multi_task_run(tmp_path)
-    metadata = {"task_obs_widths": [2, 4]}
+    metadata = {"task_columns": [[[0, 2]], [[0, 4]]]}
     check_resumed_tasks(checkpoint, _toy().env, metadata)
 
     reordered = build_multitask_env(
@@ -701,7 +731,7 @@ def test_a_resume_that_reorders_or_rewidens_the_tasks_is_refused(tmp_path):
     with pytest.raises(ValueError, match="trained tasks"):
         check_resumed_tasks(checkpoint, reordered.env, metadata)
     with pytest.raises(ValueError, match="trained tasks"):
-        check_resumed_tasks(checkpoint, _toy().env, {"task_obs_widths": [2, 3]})
+        check_resumed_tasks(checkpoint, _toy().env, {"task_columns": [[[0, 2]], [[0, 3]]]})
 
 
 def test_a_single_task_run_has_one_world_with_no_name(monkeypatch):

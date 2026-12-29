@@ -11,7 +11,12 @@ from flax import nnx
 
 from roxie.models.vision import vision_encoder
 from roxie.utils import precision
-from roxie.utils.math import finite_or_zero, inv_softplus
+from roxie.utils.math import (
+    column_ranges,
+    finite_or_zero,
+    inv_softplus,
+    read_columns,
+)
 
 
 def torch_linear_init(fan_in: int, gain: float = 1.0):
@@ -139,8 +144,8 @@ class DeterministicActor(nnx.Module):
     """MLP deterministic policy squashed into [-1, 1] via tanh.
 
     Attributes:
-        in_features: how many leading observation columns it reads. The rest
-          are the critic's alone (`FuncEnv.privileged_size`).
+        columns: the `[start, stop)` observation ranges it reads, `in_features`
+          wide in all; None reads everything.
     """
 
     def __init__(
@@ -155,12 +160,15 @@ class DeterministicActor(nnx.Module):
         dropout_rate: float = 0.0,
         output_init_scale: float = 0.01,
         vision: Optional[Mapping] = None,
+        columns: Optional[Sequence[Sequence[int]]] = None,
     ):
         self.use_layer_norm = use_layer_norm
         self.activation_fn = activation_fn
         self.action_dim = action_dim
-        self.in_features = in_features
-        self.encoder, in_features = vision_encoder(vision, in_features, rngs=rngs)
+        self.columns = column_ranges(columns)
+        self.encoder, in_features = vision_encoder(
+            vision, in_features, self.columns, rngs=rngs
+        )
 
         hidden_layers = []
         norm_layers = []
@@ -188,7 +196,7 @@ class DeterministicActor(nnx.Module):
 
     def forward(self, x: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Computes a single forward pass, returning `(action, pre_activation)`."""
-        x = x[..., : self.in_features]
+        x = read_columns(x, self.columns)
         if self.encoder is not None:
             x = self.encoder(x)
         for i, layer in enumerate(self.hidden_layers):
@@ -208,8 +216,8 @@ class StochasticActor(nnx.Module):
     """MLP stochastic policy outputting a `TanhNormal` or a `ClippedNormal`.
 
     Attributes:
-        in_features: how many leading observation columns it reads. The rest
-          are the critic's alone (`FuncEnv.privileged_size`).
+        columns: the `[start, stop)` observation ranges it reads, `in_features`
+          wide in all; None reads everything.
     """
 
     def __init__(
@@ -230,6 +238,7 @@ class StochasticActor(nnx.Module):
         log_std_param: bool = False,
         torch_init: bool = False,
         vision: Optional[Mapping] = None,
+        columns: Optional[Sequence[Sequence[int]]] = None,
     ):
         if log_std_param and state_dependent_std:
             raise ValueError(
@@ -244,8 +253,10 @@ class StochasticActor(nnx.Module):
         self.state_dependent_std = state_dependent_std
         self.squash = squash
         self.log_std_param = log_std_param
-        self.in_features = in_features
-        self.encoder, in_features = vision_encoder(vision, in_features, rngs=rngs)
+        self.columns = column_ranges(columns)
+        self.encoder, in_features = vision_encoder(
+            vision, in_features, self.columns, rngs=rngs
+        )
 
         hidden_layers = []
         norm_layers = []
@@ -297,7 +308,7 @@ class StochasticActor(nnx.Module):
             )
 
     def __call__(self, x: jnp.ndarray) -> TanhNormal:
-        x = x[..., : self.in_features]
+        x = read_columns(x, self.columns)
         if self.encoder is not None:
             x = self.encoder(x)
         for i, layer in enumerate(self.hidden_layers):

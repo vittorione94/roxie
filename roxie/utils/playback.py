@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 from hydra.utils import get_class, get_method
 from omegaconf import OmegaConf
@@ -23,8 +24,10 @@ from roxie.environment.loader import (
     publish_env_shapes,
     task_blocks,
 )
+from roxie.environment.multitask import spread_columns
 from roxie.utils import hydra_searchpath
 from roxie.utils.checkpoint import read_checkpoint
+from roxie.utils.math import column_ranges
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,34 +105,31 @@ def select_task(cfg: Any, task_id: str | None) -> tuple[Any, int | None]:
 
 
 @functools.lru_cache(maxsize=1)
-def _task_layout(checkpoint_path: str) -> tuple[int, int, tuple[int, ...]]:
-    """`(num_tasks, padded_width, task_widths)` a multi-task policy trained on.
-
-    The layout is read off the checkpoint rather than the config: the trainer
-    records each task's own width beside its progress, and the padding is to
-    the widest.
-    """
-    loaded = read_checkpoint(Path(checkpoint_path).resolve(), only=("metadata",))
-    widths = tuple(int(width) for width in loaded["metadata"]["task_obs_widths"])
-    return len(widths), max(widths), widths
+def _saved(checkpoint_path: str) -> dict[str, Any]:
+    """The checkpoint's hyperparameters and metadata, without its weights."""
+    return read_checkpoint(
+        Path(checkpoint_path).resolve(), only=("hyperparams", "metadata"),
+    )
 
 
 def _task_input(checkpoint_path: str, task: int, width: int):
     """`(observe, obs_size)` feeding one task's world to a multi-task policy."""
-    num_tasks, padded, widths = _task_layout(checkpoint_path)
-    trained = widths[task]
+    metadata = _saved(checkpoint_path)["metadata"]
+    columns = tuple(map(column_ranges, metadata["task_columns"]))
+    padded = max(stop for ranges in columns for _, stop in ranges)
+    trained = sum(stop - start for start, stop in columns[task])
     if width != trained:
         raise ValueError(
             f"the replay env gives this task {width} observation columns, but "
             f"it trained on {trained}."
         )
-    pad = np.zeros(padded - width, dtype=np.float32)
-    hot = np.eye(num_tasks, dtype=np.float32)[task]
+    hot = np.eye(len(columns), dtype=np.float32)[task]
 
     def observe(obs):
-        return np.concatenate([np.asarray(obs, dtype=np.float32), pad, hot])
+        obs = jnp.asarray(obs, dtype=jnp.float32)
+        return np.concatenate([spread_columns(obs, columns[task], padded), hot])
 
-    return observe, padded + num_tasks
+    return observe, padded + len(columns)
 
 
 def _single_task(obs):
@@ -174,11 +174,13 @@ def _load_world(
     observe = _single_task
     if task is not None:
         observe, obs_size = _task_input(checkpoint_path, task, obs_size)
-    publish_env_shapes(
-        cfg.env, obs_size, action_size,
-        pixel_shape=getattr(func_env, "pixel_shape", None),
-        privileged_size=getattr(func_env, "privileged_size", 0),
-    )
+    saved = _saved(checkpoint_path)["hyperparams"]
+    # A baseline has no networks to size.
+    if "actor_columns" in saved:
+        publish_env_shapes(
+            cfg.env, saved["actor_columns"], saved["critic_columns"], action_size,
+            pixel_shape=getattr(func_env, "pixel_shape", None),
+        )
 
     return {
         "cfg": cfg,

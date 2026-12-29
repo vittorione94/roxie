@@ -5,9 +5,9 @@ block, with its own physics, observation and reward. Nothing is shared between
 tasks or detected about them; they only have to agree on an action space.
 
 The composite gives each task a fixed, contiguous block of worlds, in one-hot
-order, sized by the task weights at launch. It zero-pads every observation to
-the widest task and appends the task's one-hot, and passes each task's own
-reward and done flags through untouched. A world keeps its task for the whole
+order, sized by the task weights at launch. It zero-pads every part of an
+observation to the widest task's and appends the task's one-hot, and passes each
+task's own reward and done flags through untouched. A world keeps its task for the whole
 run: its physics belongs to its task's env, and moving it would mean recompiling.
 Steering what the learner trains on is the replay's job instead
 (`ReplayManager.draw`).
@@ -61,23 +61,42 @@ def allocate_worlds(weights, total: int) -> tuple[int, ...]:
     return tuple(int(c) for c in counts)
 
 
+def spread_columns(obs, columns, width: int):
+    """Places an observation's columns at the ranges `columns` of a zero row."""
+    out, start = jnp.zeros(obs.shape[:-1] + (width,), obs.dtype), 0
+    for a, b in columns:
+        out = out.at[..., a:b].set(obs[..., start:start + b - a])
+        start += b - a
+    return out
+
+
 class TaskLayout:
     """Where each task's worlds and observation columns sit in the batch.
 
     Attributes:
         names: The tasks, in one-hot order.
         counts: Each task's number of worlds, fixed for the run.
-        widths: Each task's own observation width.
+        parts: The width of every part any task has, padded to the widest.
+        columns: The padded columns each task fills, a range for each part.
         width: The padded observation width, before the one-hot.
         slices: Each task's contiguous block of worlds.
         task_ids: Each world's task.
     """
 
-    def __init__(self, names, counts, widths):
+    def __init__(self, names, counts, task_parts):
         self.names = tuple(names)
         self.counts = tuple(int(c) for c in counts)
-        self.widths = tuple(int(w) for w in widths)
-        self.width = max(self.widths)
+        self.parts = {}
+        for parts in task_parts:
+            for name, width in parts.items():
+                self.parts[name] = max(self.parts.get(name, 0), int(width))
+        self.width = sum(self.parts.values())
+        starts = dict(zip(self.parts, np.cumsum([0, *self.parts.values()])))
+        self.columns = tuple(
+            tuple((int(starts[name]), int(starts[name] + width))
+                  for name, width in parts.items())
+            for parts in task_parts
+        )
         bounds = np.cumsum((0,) + self.counts)
         self.slices = tuple(
             slice(int(a), int(b)) for a, b in zip(bounds[:-1], bounds[1:])
@@ -85,18 +104,17 @@ class TaskLayout:
         self.task_ids = np.repeat(np.arange(len(self.names)), self.counts)
         self._eye = np.eye(len(self.names), dtype=np.float32)
 
-    def compose(self, parts):
+    def compose(self, observations):
         """Pads each task's `(n_k, D_k)` observations and appends the one-hot."""
         rows = []
-        # Not `self.width`: a teacher's observations have widths of their own.
-        width = max(obs.shape[1] for obs in parts)
-        for k, obs in enumerate(parts):
-            n = obs.shape[0]
-            pad = jnp.zeros((n, width - obs.shape[1]), dtype=obs.dtype)
+        for k, obs in enumerate(observations):
             hot = jnp.broadcast_to(
-                jnp.asarray(self._eye[k], dtype=obs.dtype), (n, len(self.names))
+                jnp.asarray(self._eye[k], dtype=obs.dtype),
+                (obs.shape[0], len(self.names)),
             )
-            rows.append(jnp.concatenate([obs, pad, hot], axis=1))
+            rows.append(jnp.concatenate(
+                [spread_columns(obs, self.columns[k], self.width), hot], axis=1,
+            ))
         return jnp.concatenate(rows, axis=0)
 
 
@@ -181,16 +199,28 @@ class MultiTaskEnv:
 
     def __init__(self, envs: dict):
         self.envs = tuple(envs.values())
-        if any(getattr(env, "privileged_size", 0) for env in self.envs):
-            raise ValueError(
-                "a multi-task observation ends in the task's one-hot, so its "
-                "tasks cannot end theirs in columns only the critic reads"
-            )
         self.layout = TaskLayout(
             envs, [env.num_envs for env in self.envs],
-            [functional.space_size(env.single_observation_space)
-             for env in self.envs],
+            [env.observation_parts for env in self.envs],
         )
+        self.observation_parts = {**self.layout.parts, "task": len(self.envs)}
+        self.actor_reads, self.critic_reads = (
+            tuple(
+                part for part in self.observation_parts
+                if part == "task"
+                or any(part in getattr(env, reads) for env in self.envs)
+            )
+            for reads in ("actor_reads", "critic_reads")
+        )
+        # One actor serves every task, so it would see what one of them hides.
+        for env, name in zip(self.envs, self.layout.names):
+            shown = (set(env.observation_parts) - set(env.actor_reads)
+                     ) & set(self.actor_reads)
+            if shown:
+                raise ValueError(
+                    f"task {name!r} keeps {sorted(shown)} from its actor, but "
+                    f"another task's actor reads it; rename one of the two"
+                )
         self.task_names = self.layout.names
         self.task_counts = self.layout.counts
         self.task_ids = self.layout.task_ids
@@ -228,13 +258,29 @@ class MultiTaskEnv:
         )
 
     def teacher_observation(self, state, key, params=None):
-        """What a teacher sees of every world, composed as `obs` is."""
+        """What a teacher sees of every world, composed as `obs` is.
+
+        Raises:
+            ValueError: if the tasks differ in several parts, as nothing says
+              which columns of a teacher's observation belong to which.
+        """
         keys = jax.random.split(key, len(self.envs))
-        return self.layout.compose([
+        seen = [
             env.teacher_observation(sub, k, p)
             for env, sub, k, p in zip(
                 self.envs, state.env_state, keys, self._params(params))
-        ])
+        ]
+        widths = [obs.shape[1] for obs in seen]
+        if len(self.layout.parts) > 1 and (
+                len(set(widths)) > 1 or len(set(self.layout.columns)) > 1):
+            raise ValueError(
+                "a multi-task teacher needs tasks with the same observation "
+                f"parts, or with a single one; got {self.layout.parts}"
+            )
+        # Its own layout: a teacher's observations have widths of their own.
+        return TaskLayout(
+            self.task_names, self.task_counts, [{"state": w} for w in widths],
+        ).compose(seen)
 
     def step(self, state, action, key, reset_pool=None, params=None):
         """Steps every task on its own block of the batch."""

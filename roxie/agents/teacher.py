@@ -83,8 +83,8 @@ def load_teacher(path, action_low, action_high, pixel_shape=None) -> Teacher:
 
     cfg = load_config(str(checkpoint))
     publish_env_shapes(
-        cfg.env, obs_size, len(action_low), pixel_shape,
-        privileged_size=obs_size - int(saved["actor_obs_size"]),
+        cfg.env, saved["actor_columns"], saved["critic_columns"],
+        len(action_low), pixel_shape,
     )
     fields = {f.name for f in dataclasses.fields(AgentHyperparams)}
     teacher = Teacher(

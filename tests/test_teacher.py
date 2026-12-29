@@ -115,8 +115,8 @@ def test_a_restored_teacher_acts_as_its_run_evaluated(teacher_run):
     )
 
 
-def test_a_teacher_may_have_had_columns_only_its_critic_read(tmp_path):
-    agent = harness.build("ppo", obs_size=PRIVILEGED, privileged_size=OBS)
+def test_a_teacher_may_have_read_other_columns_than_its_critic(tmp_path):
+    agent = harness.build("ppo", obs_size=PRIVILEGED, actor_columns=[[2, OBS]])
     _save_run(tmp_path, agent)
     obs = jax.random.normal(jax.random.PRNGKey(1), (4, PRIVILEGED), jnp.float32)
     np.testing.assert_allclose(

@@ -26,7 +26,7 @@ import numpy as np
 import pytest
 
 from tests import harness
-from tests.harness import AGENTS, DETERMINISTIC, ENVS, OBS
+from tests.harness import ACT, AGENTS, DETERMINISTIC, ENVS, OBS
 
 # Keys shared by every actor that squashes through a tanh, from `actor_aux`.
 SQUASHED_ACTOR = {"pre_act_abs", "pre_act_max", "sat_frac", "tanh_grad", "actor_q"}
@@ -330,20 +330,26 @@ def test_the_saturation_penalty_reaches_every_deterministic_actor(name):
 
 
 @pytest.mark.parametrize("name", AGENTS)
-def test_only_the_critic_reads_the_privileged_columns(name):
-    seen = OBS - 3
-    agent, _ = harness.warmed(name, privileged_size=3)
-
-    def privileged_weights():
-        critic = getattr(agent.state.critic, "critic1", agent.state.critic)
-        return np.array(critic.mlp.hidden_layers[0].kernel[...])[seen:OBS]
-
-    before = privileged_weights()
+def test_the_actor_and_the_critic_each_read_their_own_columns(name):
+    """Each has columns of its own and they share the last, around a gap."""
+    actor, critic = [0, 1, 7], [3, 4, 7]
+    agent, _ = harness.warmed(
+        name, actor_columns=[[0, 2], [7, 8]], critic_columns=[[3, 5], [7, 8]],
+    )
     agent.learn(jax.random.PRNGKey(0))
-    assert np.all(np.any(privileged_weights() != before, axis=1))
-
     obs = jax.random.normal(jax.random.PRNGKey(1), (ENVS, OBS), jnp.float32)
-    act = lambda x: np.asarray(
-        agent.select_action(x, jax.random.PRNGKey(2), evaluate=True)[0])
-    np.testing.assert_array_equal(act(obs), act(obs.at[:, seen:].add(1.0)))
-    assert np.any(act(obs) != act(obs.at[:, seen - 1].add(1.0)))
+    actions = jnp.zeros((ENVS, ACT), jnp.float32)
+
+    def act(x):
+        return agent.eval_action(x, agent.state.actor, agent.state.obs_stats)
+
+    def value(x):
+        inputs = (x,) if name == "ppo" else (x, actions)
+        return jax.tree.leaves(agent.state.critic(*inputs))[0]
+
+    for network, reads in ((act, actor), (value, critic)):
+        changes = [
+            column for column in range(OBS)
+            if np.any(network(obs) != network(obs.at[:, column].add(1.0)))
+        ]
+        assert changes == reads, name

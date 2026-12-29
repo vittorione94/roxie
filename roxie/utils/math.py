@@ -52,6 +52,22 @@ def normalize_obs(
     return jnp.concatenate([z, hot], axis=-1)
 
 
+def column_ranges(columns):
+    """A config's `[start, stop)` pairs as a hashable tuple; None stays None."""
+    if columns is None:
+        return None
+    return tuple((int(start), int(stop)) for start, stop in columns)
+
+
+def read_columns(observation: jnp.ndarray, columns) -> jnp.ndarray:
+    """The columns of a flat observation one network reads; None reads all."""
+    if columns is None:
+        return observation
+    return jnp.concatenate(
+        [observation[..., start:stop] for start, stop in columns], axis=-1
+    )
+
+
 @struct.dataclass
 class ObsStats:
     """Running moment accumulators for observation normalization, per task.

@@ -31,7 +31,16 @@ class PlaygroundFuncEnv(FuncEnv):
         )
         if isinstance(obs_size, Mapping):
             self._obs_keys, self.pixel_shape = _obs_layout(obs_size)
-            obs_size = sum(math.prod(obs_size[k]) for k in self._obs_keys)
+            self.observation_parts = {
+                key: math.prod(obs_size[key]) for key in self._obs_keys
+            }
+            if "privileged_state" in self._obs_keys:
+                self.actor_reads = tuple(
+                    key for key in self._obs_keys if key != "privileged_state"
+                )
+                # Alone, as upstream trains it: it repeats `state`.
+                self.critic_reads = ("privileged_state",)
+            obs_size = sum(self.observation_parts.values())
         else:
             self._obs_keys = None
         self.observation_space = functional.unbounded_box(obs_size)
@@ -85,11 +94,11 @@ def _obs_layout(sizes: Mapping) -> tuple[tuple[str, ...], tuple[int, ...] | None
 
     Returns:
         `(keys, pixel_shape)` — every group in concatenation order, and the
-        shape of the `pixels/` group.
+        shape of the `pixels/` group, None without one.
 
     Raises:
-        ValueError: on more than one camera, on none, or on any group besides
-          `state`.
+        ValueError: on more than one camera, on nothing for the actor to see,
+          or on a group it cannot tell who should see.
     """
     pixels = sorted(key for key in sizes if key.startswith("pixels/"))
     if len(pixels) > 1:
@@ -98,13 +107,12 @@ def _obs_layout(sizes: Mapping) -> tuple[tuple[str, ...], tuple[int, ...] | None
             f"encoder reads exactly one"
         )
     rest = sorted(key for key in sizes if not key.startswith("pixels/"))
-    # Flattening hands every group to the actor, so `privileged_state` is out.
-    if not pixels or set(rest) - {"state"}:
+    if set(rest) - {"state", "privileged_state"} or not (pixels or "state" in rest):
         raise ValueError(
-            f"a dict observation is flattened for the policy only as one "
-            f"`pixels/` camera and an optional `state`; got {sorted(sizes)}"
+            f"a dict observation may hold one `pixels/` camera, a `state` and "
+            f"the critic's `privileged_state`; got {sorted(sizes)}"
         )
-    pixel_shape = tuple(int(d) for d in sizes[pixels[0]])
+    pixel_shape = tuple(int(d) for d in sizes[pixels[0]]) if pixels else None
     return tuple(pixels + rest), pixel_shape
 
 
@@ -265,6 +273,10 @@ TRAINER_ENV_KEYS = frozenset({
     "test_episodes",
     "viewer",
     "player",
+    "actor_reads",
+    "critic_reads",
+    "actor_columns",
+    "critic_columns",
     "obs_size",
     "critic_obs_size",
     "action_size",
@@ -273,23 +285,59 @@ TRAINER_ENV_KEYS = frozenset({
 })
 
 
+def _part_columns(parts: Mapping[str, int], reads) -> list[list[int]]:
+    """The `[start, stop)` ranges the parts named in `reads` cover, in order."""
+    unknown = set(reads) - set(parts)
+    if unknown or not reads:
+        raise ValueError(
+            f"a network cannot read {sorted(unknown) or 'nothing'}: the "
+            f"observation's parts are {list(parts)}"
+        )
+    columns, start = [], 0
+    for name, width in parts.items():
+        if name in reads:
+            if columns and columns[-1][1] == start:
+                columns[-1][1] += width
+            else:
+                columns.append([start, start + width])
+        start += width
+    return columns
+
+
+def network_columns(env: Any, cfg_env: Any) -> tuple[list, list]:
+    """The observation columns the actor and the critic read.
+
+    The block's `actor_reads` and `critic_reads` go before the env's own.
+    """
+    return tuple(
+        _part_columns(
+            env.observation_parts, cfg_env.get(name) or getattr(env, name),
+        )
+        for name in ("actor_reads", "critic_reads")
+    )
+
+
 def publish_env_shapes(
     cfg_env: DictConfig,
-    obs_size: int,
+    actor_columns,
+    critic_columns,
     action_size: int,
     pixel_shape: tuple[int, ...] | None = None,
-    privileged_size: int = 0,
 ) -> None:
     """Writes the shapes the network blocks interpolate into the env block.
 
-    `obs_size` counts every column; the block's own `obs_size` is the actor's
-    width, which leaves the last `privileged_size` of them out.
+    The columns are `network_columns`', or those a checkpoint was saved with.
     """
+    actor, critic = (
+        [[int(start), int(stop)] for start, stop in columns]
+        for columns in (actor_columns, critic_columns)
+    )
     with open_dict(cfg_env):
-        cfg_env.obs_size = int(obs_size) - int(privileged_size)
-        cfg_env.critic_obs_size = int(obs_size)
+        cfg_env.actor_columns, cfg_env.critic_columns = actor, critic
+        cfg_env.obs_size = sum(stop - start for start, stop in actor)
+        cfg_env.critic_obs_size = sum(stop - start for start, stop in critic)
         cfg_env.action_size = int(action_size)
-        cfg_env.obs_action_size = int(obs_size) + int(action_size)
+        cfg_env.obs_action_size = cfg_env.critic_obs_size + int(action_size)
         cfg_env.pixel_shape = (
             None if pixel_shape is None else [int(d) for d in pixel_shape]
         )
