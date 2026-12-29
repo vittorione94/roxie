@@ -168,9 +168,6 @@ def _save(agent, path, **kwargs):
         checkpointer.save(Path(path).resolve(), payload)
 
 
-# Locating a checkpoint
-
-
 class TestFindCheckpoint:
     def test_parses_step_count_from_the_directory_name(self):
         assert checkpoint_steps("/runs/x/checkpoints/500000") == 500_000
@@ -199,9 +196,6 @@ class TestFindCheckpoint:
             find_checkpoint(tmp_path)
 
 
-# The per-agent round trip
-
-
 @pytest.mark.parametrize("name", AGENTS)
 def test_resume_continues_the_run_it_interrupted(name, tmp_path):
     """The whole feature in one assertion, for every agent that learns.
@@ -228,10 +222,8 @@ def test_resume_continues_the_run_it_interrupted(name, tmp_path):
     assert metadata["buffer_restored"] is True
     _assert_same_state(uninterrupted, resumed)
 
-    # Same continuation for both: the same fresh transitions, then the same
-    # update with the same key.
-    # Four iterations rather than a second warmup: the buffers are already
-    # full, and PPO's queue is exactly `sample_sequence_length` rows wide.
+    # Four iterations, not a warmup: the buffers are already full, and PPO's
+    # queue is exactly `sample_sequence_length` rows wide.
     continue_key = jax.random.PRNGKey(7)
     for agent in (uninterrupted, resumed):
         harness.drive(agent, 4, continue_key)
@@ -240,12 +232,7 @@ def test_resume_continues_the_run_it_interrupted(name, tmp_path):
     _assert_same_state(uninterrupted, resumed)
 
 
-# What a checkpoint carries, driven through one agent
-#
-# These five are claims about the SAVE FORMAT rather than about any one
-# algorithm — the per-agent round trip above is what covers the algorithms — so
-# they share one trained TD3 and the two checkpoints it writes. Training an
-# agent is a compile; writing a checkpoint is not.
+# What a checkpoint carries: save-format claims, so one trained TD3 serves all.
 
 
 @pytest.fixture(scope="module")
@@ -285,20 +272,25 @@ def test_the_restored_buffer_is_still_a_flashbax_state(saved):
     harness.drive(restored, 2, jax.random.PRNGKey(13))
 
 
-def test_a_buffer_from_a_different_env_count_is_refused(saved):
-    """Resuming with a changed `parallel_envs` must not splice a mis-shaped
-    buffer into the agent; it falls back to refilling."""
-    _agent, root = saved
+def _td3(num_envs, noise):
+    """The harness's TD3 for another env count or exploration noise."""
     cfg = harness.agent_config("td3")
-    cfg.memory_config.add_batch_size = ENVS * 2
-    wider = build_agent(
+    cfg.memory_config.add_batch_size = num_envs
+    return build_agent(
         cfg,
         env_obs_size=OBS,
         env_action_size=ACT,
         action_low=-jnp.ones(ACT, dtype=jnp.float32),
         action_high=jnp.ones(ACT, dtype=jnp.float32),
-        noise_config=OmegaConf.load(harness.CONFIGS / "noise" / "gaussian.yaml"),
+        noise_config=OmegaConf.load(harness.CONFIGS / "noise" / f"{noise}.yaml"),
     )
+
+
+def test_a_buffer_from_a_different_env_count_is_refused(saved):
+    """Resuming with a changed `parallel_envs` must not splice a mis-shaped
+    buffer into the agent; it falls back to refilling."""
+    _agent, root = saved
+    wider = _td3(ENVS * 2, "gaussian")
     before = _leaves(wider.state.actor)
     metadata = wider.restore(root / "with_buffer")
 
@@ -324,6 +316,23 @@ def test_exploration_schedule_does_not_restart(saved):
     restored.restore(root / "1024")
     assert int(restored.noise_module.step_count.get_value()) == count
     assert float(restored.noise_module.get_current_scale()) == pytest.approx(scale)
+
+
+def test_ou_noise_keeps_one_row_per_env(tmp_path):
+    """The compiled rollout carries the noise state, so acting must not change
+    its shape, and a resume must size it for the envs it now has."""
+    agent = _td3(ENVS, "ou")
+    noise = agent.noise_module
+    assert noise.noise_state.get_value().shape == (ENVS, ACT)
+    agent.select_action(jnp.ones((ENVS, OBS), jnp.float32), jax.random.PRNGKey(0))
+    assert noise.noise_state.get_value().shape == (ENVS, ACT)
+    assert jnp.all(noise.noise_state.get_value() != 0)
+    _save(agent, tmp_path / "ou")
+
+    wider = _td3(ENVS * 2, "ou")
+    wider.restore(tmp_path / "ou")
+    assert wider.noise_module.noise_state.get_value().shape == (ENVS * 2, ACT)
+    assert int(wider.noise_module.step_count.get_value()) == ENVS
 
 
 def test_stateless_agent_restores_metadata_only(saved):
@@ -466,11 +475,10 @@ def test_trainer_resumes_the_run_end_to_end(tmp_path, logging_to):
     def run(steps, agent, resume=None):
         trainer = Trainer(
             output_dir=str(tmp_path), steps=steps, epoch_steps=8 * ENVS,
-            save_steps=first, test_episodes=2, show_progress=False,
+            save_steps=first, show_progress=False,
             save_buffer=True, resume=resume,
         )
-        trainer.initialize(agent=agent, environment=env, test_environment=test_env)
-        trainer.run(ENVS, nnx.Rngs(envs=0, agent=3))
+        trainer.run(agent, env, test_env, ENVS, nnx.Rngs(envs=0, agent=3))
         return trainer
 
     run(first, harness.build("td3"))
@@ -492,11 +500,41 @@ def test_trainer_resumes_the_run_end_to_end(tmp_path, logging_to):
     assert (Path(tmp_path) / "checkpoints" / str(second)).is_dir()
 
 
+def test_a_fresh_run_fills_the_replay_before_its_first_pass(tmp_path, logging_to):
+    agent = harness.build("td3")
+    seen = []
+    learn = agent.learn
+
+    def spy(key, n_steps=None):
+        seen.append((
+            bool(agent.replay.can_sample(agent.state.buffer_state)),
+            float(jax.numpy.sum(agent.state.obs_stats.count)),
+        ))
+        return learn(key, n_steps)
+
+    agent.learn = spy
+    env, test_env = _fake_vector_env(), _fake_vector_env(num_envs=2)
+    trainer = Trainer(
+        output_dir=str(tmp_path), steps=16 * ENVS, epoch_steps=8 * ENVS,
+        save_steps=16 * ENVS, show_progress=False,
+    )
+    trainer.run(agent, env, test_env, ENVS, nnx.Rngs(envs=0, agent=3))
+
+    can_sample, observations = seen[0]
+    assert can_sample
+    assert observations > 0
+
+
+def test_learning_from_a_replay_it_cannot_sample_is_refused():
+    with pytest.raises(ValueError, match="memory_warmup"):
+        Trainer._precompile_update(harness.build("td3"), jax.random.PRNGKey(0))
+
+
 def test_a_resume_without_a_saved_buffer_refills_it(tmp_path, logging_to):
     """Without `save_buffer`, a resumed off-policy run must re-run warmup —
     otherwise its first gradient steps sample an all-zero buffer.
 
-    Stops at `initialize`: running the second leg would only re-time the loop
+    Stops before the second leg: running it would only re-time the loop
     the test above already drives, and what the refill costs is the arithmetic
     `_warmup_iters` reports.
     """
@@ -505,12 +543,9 @@ def test_a_resume_without_a_saved_buffer_refills_it(tmp_path, logging_to):
 
     trainer = Trainer(
         output_dir=str(tmp_path), steps=steps, epoch_steps=8 * ENVS,
-        save_steps=steps, test_episodes=2, show_progress=False,
+        save_steps=steps, show_progress=False,
     )
-    trainer.initialize(
-        agent=harness.build("td3"), environment=env, test_environment=env
-    )
-    trainer.run(ENVS, nnx.Rngs(envs=0, agent=3))
+    trainer.run(harness.build("td3"), env, env, ENVS, nnx.Rngs(envs=0, agent=3))
 
     resumed_agent = harness.build("td3")
     metadata = resumed_agent.restore(find_checkpoint(tmp_path))
@@ -518,10 +553,7 @@ def test_a_resume_without_a_saved_buffer_refills_it(tmp_path, logging_to):
 
     resumed = Trainer(
         output_dir=str(tmp_path), steps=steps + 8 * ENVS, epoch_steps=8 * ENVS,
-        save_steps=steps, test_episodes=2, show_progress=False, resume=metadata,
-    )
-    resumed.initialize(
-        agent=resumed_agent, environment=env, test_environment=env
+        save_steps=steps, show_progress=False, resume=metadata,
     )
     assert resumed._warmup_iters(resumed_agent.hp.memory_warmup, ENVS) == (
         resumed_agent.hp.memory_warmup // ENVS

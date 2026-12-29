@@ -1,6 +1,7 @@
 """Exploration noise modules for action and parameter space perturbation."""
 
 import abc
+from collections.abc import Sequence
 from typing import Optional
 
 import jax
@@ -12,14 +13,19 @@ from roxie.utils.precision import FLOAT
 
 
 class NoiseModule(nnx.Module):
-    """Abstract base class for action-space exploration noise modules."""
+    """Abstract base class for action-space exploration noise modules.
+
+    Attributes:
+        action_shape: the shape of the actions noise is added to, `(A,)` for
+          one env or `(num_envs, A)` for a batch of them.
+    """
 
     def __init__(
         self,
-        action_shape: tuple,
+        action_shape: Sequence[int],
         initial_noise_scale: float = 0.1,
         decay_schedule: Optional[DecaySchedule] = None,
-    ):
+    ) -> None:
         self.action_shape = action_shape
         self.initial_noise_scale = initial_noise_scale
         self.decay_schedule = decay_schedule or ConstantSchedule()
@@ -32,13 +38,13 @@ class NoiseModule(nnx.Module):
         """Samples unscaled noise for the current step."""
         pass
 
-    def get_current_scale(self) -> float:
+    def get_current_scale(self) -> jnp.ndarray:
         """Computes the active noise scale based on the decay schedule."""
         return self.decay_schedule(
             self.initial_noise_scale, self.step_count.get_value()
         )
 
-    def reset_noise(self):
+    def reset_noise(self) -> None:
         """Resets internal state buffers on episode boundaries."""
         pass
 
@@ -85,14 +91,14 @@ class OrnsteinUhlenbeckNoise(NoiseModule):
 
     def __init__(
         self,
-        action_shape: tuple,
+        action_shape: Sequence[int],
         initial_noise_scale: float = 0.1,
         decay_schedule: Optional[DecaySchedule] = None,
         theta: float = 0.15,
         dt: float = 1.0,
         clip: float = 2.0,
         mu: float = 0.0,
-    ):
+    ) -> None:
         super().__init__(action_shape, initial_noise_scale, decay_schedule)
         self.theta = theta
         self.dt = dt
@@ -119,7 +125,7 @@ class OrnsteinUhlenbeckNoise(NoiseModule):
 
         return new_noise
 
-    def reset_noise(self):
+    def reset_noise(self) -> None:
         """Resets the noise state to zero."""
         self.noise_state.set_value(jnp.zeros(self.action_shape, dtype=FLOAT))
 
@@ -146,7 +152,7 @@ class ParameterNoise(nnx.Module):
         desired_action_stddev: float = 0.1,
         adaptation_coefficient: float = 1.01,
         decay_schedule: Optional[DecaySchedule] = None,
-    ):
+    ) -> None:
         self.initial_stddev = initial_stddev
         self.desired_action_stddev = desired_action_stddev
         self.adaptation_coefficient = adaptation_coefficient
@@ -169,21 +175,21 @@ class ParameterNoise(nnx.Module):
 
         params = nnx.state(perturbed_model, nnx.Param)
 
-        def add_param_noise(param, key):
+        def add_param_noise(param: jnp.ndarray, key: jax.Array) -> jnp.ndarray:
             noise = jax.random.normal(
                 key, param.shape, dtype=param.dtype
             ) * current_scale
             return param + noise
 
-        keys = jax.random.split(key, len(jax.tree_leaves(params)))
-        key_tree = jax.tree_unflatten(jax.tree_structure(params), keys)
+        keys = jax.random.split(key, len(jax.tree.leaves(params)))
+        key_tree = jax.tree.unflatten(jax.tree.structure(params), keys)
 
-        noisy_params = jax.tree_map(add_param_noise, params, key_tree)
+        noisy_params = jax.tree.map(add_param_noise, params, key_tree)
         nnx.update(perturbed_model, noisy_params)
 
         return perturbed_model
 
-    def adapt_noise(self, action_distance: float):
+    def adapt_noise(self, action_distance: float) -> None:
         """Adapts parameter standard deviation based on measured action distance."""
         if action_distance > self.desired_action_stddev:
             self.current_stddev.set_value(
@@ -207,85 +213,80 @@ class ParameterNoise(nnx.Module):
         }
 
 
-class AdaptiveNoise(NoiseModule):
-    """Action noise scale that dynamically adapts to empirical action variance."""
+class AdaptiveNoise(GaussianNoise):
+    """Gaussian noise whose scale adapts to the variance of recent actions."""
 
     def __init__(
         self,
-        action_shape: tuple,
+        action_shape: Sequence[int],
         initial_noise_scale: float = 0.1,
         decay_schedule: Optional[DecaySchedule] = None,
         adaptation_rate: float = 0.01,
         target_variance: float = 0.1,
         window_size: int = 100,
-    ):
+    ) -> None:
         super().__init__(action_shape, initial_noise_scale, decay_schedule)
         self.adaptation_rate = adaptation_rate
         self.target_variance = target_variance
         self.window_size = window_size
 
         self.action_buffer = nnx.Variable(
-            jnp.zeros((window_size,) + action_shape, dtype=FLOAT)
+            jnp.zeros((window_size, action_shape[-1]), dtype=FLOAT)
         )
-        self.buffer_index = nnx.Variable(0)
-        self.buffer_full = nnx.Variable(False)
+        self.num_buffered = nnx.Variable(0)
 
         self.adaptive_scale = nnx.Variable(1.0)
 
-    def update_action_history(self, actions: jnp.ndarray):
-        """Appends recent actions to the rolling history buffer."""
-        idx = self.buffer_index.get_value() % self.window_size
+    def update_action_history(self, actions: jnp.ndarray) -> None:
+        """Appends one action, or one per env, to the rolling history."""
+        recent = actions.reshape((-1, actions.shape[-1]))[-self.window_size:]
         self.action_buffer.set_value(
-            self.action_buffer.get_value().at[idx].set(actions)
+            jnp.concatenate([self.action_buffer.get_value(), recent])[
+                -self.window_size:
+            ]
         )
-        self.buffer_index.set_value(self.buffer_index.get_value() + 1)
+        self.num_buffered.set_value(jnp.minimum(
+            self.num_buffered.get_value() + recent.shape[0], self.window_size
+        ))
 
-        if self.buffer_index.get_value() >= self.window_size:
-            self.buffer_full.set_value(True)
+    def compute_action_variance(self) -> jnp.ndarray:
+        """The variance of the recent actions; the target until enough are in."""
+        return jnp.where(
+            self.num_buffered.get_value() < self.window_size,
+            self.target_variance,
+            jnp.var(self.action_buffer.get_value()),
+        )
 
-    def compute_action_variance(self) -> float:
-        """Calculates variance across recent action history."""
-        if not self.buffer_full.get_value():
-            return self.target_variance
-
-        actions = self.action_buffer.get_value()
-        return jnp.var(actions)
-
-    def adapt_scale(self):
+    def adapt_scale(self) -> None:
         """Adjusts adaptive multiplier to match target action variance."""
-        current_variance = self.compute_action_variance()
-
-        if current_variance < self.target_variance:
-            self.adaptive_scale.set_value(
-                self.adaptive_scale.get_value() * (1 + self.adaptation_rate)
-            )
-        else:
-            self.adaptive_scale.set_value(
-                self.adaptive_scale.get_value() * (1 - self.adaptation_rate)
-            )
-
+        factor = jnp.where(
+            self.compute_action_variance() < self.target_variance,
+            1 + self.adaptation_rate,
+            1 - self.adaptation_rate,
+        )
         self.adaptive_scale.set_value(
-            jnp.clip(self.adaptive_scale.get_value(), 0.1, 10.0)
+            jnp.clip(self.adaptive_scale.get_value() * factor, 0.1, 10.0)
         )
 
-    def sample_noise(self, key: jax.Array) -> jnp.ndarray:
-        """Samples standard Gaussian action noise."""
-        return jax.random.normal(key, self.action_shape, dtype=FLOAT)
+    def get_current_scale(self) -> jnp.ndarray:
+        """Computes the decayed noise scale times the adaptive multiplier."""
+        return super().get_current_scale() * self.adaptive_scale.get_value()
 
     def add_noise(
         self, actions: jnp.ndarray, key: jax.Array, evaluation: bool = False
     ) -> jnp.ndarray:
         """Applies variance-adapted noise to actions."""
-        if evaluation:
-            return actions
+        if not evaluation:
+            self.update_action_history(actions)
+            self.adapt_scale()
+        return super().add_noise(actions, key, evaluation)
 
-        self.update_action_history(actions)
-        self.adapt_scale()
-
-        base_scale = self.get_current_scale()
-        effective_scale = base_scale * self.adaptive_scale.get_value()
-
-        noise = self.sample_noise(key) * effective_scale
-        self.step_count.set_value(self.step_count.get_value() + 1)
-
-        return actions + noise
+    def hyperparameters(self) -> dict:
+        """Returns hyperparameters for logging."""
+        return {
+            **super().hyperparameters(),
+            "name": "Adaptive",
+            "adaptation_rate": self.adaptation_rate,
+            "target_variance": self.target_variance,
+            "window_size": self.window_size,
+        }

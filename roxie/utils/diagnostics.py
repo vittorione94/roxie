@@ -6,10 +6,8 @@ import jax.numpy as jnp
 
 from roxie.utils.precision import FLOAT
 
-# Metric keys reduced using max rather than a weighted average.
 DIAGNOSTIC_MAX_KEYS = frozenset({"pre_act_max"})
 
-# Metric keys summed across an epoch rather than averaged.
 DIAGNOSTIC_SUM_KEYS = frozenset({"kl_early_stops"})
 
 
@@ -68,7 +66,7 @@ class DiagnosticsTracker:
         rate_key: Optional[str] = "updates_per_env_step",
         max_keys: FrozenSet[str] = DIAGNOSTIC_MAX_KEYS,
         sum_keys: FrozenSet[str] = DIAGNOSTIC_SUM_KEYS,
-    ):
+    ) -> None:
         self.prefix = prefix
         self.rate_key = rate_key
         self.max_keys = max_keys

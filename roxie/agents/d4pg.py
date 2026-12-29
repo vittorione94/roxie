@@ -1,6 +1,7 @@
 """Distributed Distributional Deep Deterministic Policy Gradient (D4PG) agent."""
 
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -11,13 +12,14 @@ from roxie.agents.agent import LearningOutput, TrainState
 from roxie.agents.hyperparams import DDPGHyperparams
 from roxie.agents.utils import (
     fused_grad_steps,
+    imitate_teacher,
     reduce_diagnostics,
-    repack_samples,
+    sample_replay,
     soft_update,
 )
 from roxie.losses.actor_losses import d4pg_actor_loss_fn
 from roxie.losses.critic_losses import d4pg_critic_loss_fn
-from roxie.utils.math import normalize_samples, obs_mean_std
+from roxie.utils.math import obs_mean_std
 
 
 def _d4pg_grad_step(
@@ -25,22 +27,18 @@ def _d4pg_grad_step(
     key: jax.Array,
     *,
     hp: DDPGHyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
     obs_mean: jnp.ndarray,
     obs_std: jnp.ndarray,
-):
+) -> tuple[
+    jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray], dict[str, jnp.ndarray],
+]:
     """Executes a single D4PG gradient step updating actor and categorical critic networks."""
     key, noise_key = jax.random.split(key)
-    samples = replay_sample_fn(state.buffer_state, key)
-    re_packed_samples = repack_samples(samples, hp.gamma, hp.n_step)
-    re_packed_samples = normalize_samples(
-        re_packed_samples,
-        obs_mean,
-        obs_std,
-        hp.obs_norm_clip,
-        hp.normalize_observations,
+    re_packed_samples = sample_replay(
+        state, key, hp, replay_sample_fn, obs_mean, obs_std
     )
 
     (critic_loss, critic_aux), critic_grads = nnx.value_and_grad(
@@ -68,6 +66,10 @@ def _d4pg_grad_step(
         action_high,
         hp.pre_activation_coef,
     )
+    actor_loss, actor_aux, actor_grads = imitate_teacher(
+        state, re_packed_samples["observations"],
+        re_packed_samples["teacher_actions"], actor_loss, actor_aux, actor_grads,
+    )
     state.actor_optimizer.update(state.actor, actor_grads)
 
     soft_update(state.target_actor, state.actor, hp.tau)
@@ -86,10 +88,10 @@ def _d4pg_grad_steps(
     key: jax.Array,
     n_steps: int,
     hp: DDPGHyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
-):
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+) -> LearningOutput:
     """Runs one learning pass of D4PG gradient steps via `jax.lax.scan`."""
     obs_mean, obs_std = obs_mean_std(state.obs_stats, hp.obs_norm_eps)
 
@@ -126,14 +128,16 @@ class D4PG(DDPG):
         Barth-Maron et al., 2018: https://arxiv.org/abs/1804.08617
     """
 
-    def _compile_and_run(self, agent_rng: jax.Array, target_steps: int):
+    def _compile_and_run(
+        self, agent_rng: jax.Array, target_steps: int
+    ) -> tuple[int, LearningOutput]:
         """Runs one fused learning pass to update the agent."""
         return target_steps, _d4pg_grad_steps(
             self.state,
             agent_rng,
             target_steps,
             self.hp,
-            self.replay.sample,
+            self.replay.draw,
             self.action_low,
             self.action_high,
         )

@@ -2,22 +2,29 @@
 
 import dataclasses
 import functools
-from typing import NamedTuple
+from collections.abc import Callable, Iterable, Sequence
+from typing import NamedTuple, Optional
 
 import hydra
 import jax
 import jax.numpy as jnp
 import rlax
 from flax import nnx
+from omegaconf import DictConfig
 
 from roxie.agents.agent import Agent, LearningOutput, TrainState
 from roxie.agents.hyperparams import PPOHyperparams, build_hyperparams
-from roxie.agents.utils import transition_prototype
+from roxie.agents.utils import imitate_teacher, transition_prototype
 from roxie.losses.actor_losses import ppo_loss_fn
 from roxie.losses.critic_losses import ppo_critic_loss_fn
 from roxie.models.actors import stochastic_step_fn
 from roxie.utils import precision
-from roxie.utils.math import normalize_obs, obs_mean_std, scale_to_env
+from roxie.utils.math import (
+    ObsStats,
+    normalize_obs,
+    obs_mean_std,
+    scale_to_env,
+)
 from roxie.utils.memory import ReplayManager
 
 
@@ -39,7 +46,7 @@ class AdvantageScale(nnx.Module):
         count: Decayed accumulator of the weights, which debiases `mean_sq`.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.mean_sq = nnx.Param(jnp.zeros((), dtype=precision.FLOAT))
         self.count = nnx.Param(jnp.zeros((), dtype=precision.FLOAT))
 
@@ -51,7 +58,8 @@ class GradStats(NamedTuple):
         steps: Minibatch passes actually taken before the trust region tripped.
         actor_loss_sum: Summed actor loss over those passes.
         critic_loss_sum: Summed critic loss over those passes.
-        aux_sums: Summed `ppo_loss_fn` diagnostics, keyed by `_AUX_KEYS`.
+        aux_sums: Summed `ppo_loss_fn` diagnostics, keyed by `_AUX_KEYS`,
+            plus the teacher's.
         early_stops: Passes whose `approx_kl` exceeded `target_kl`.
         last_approx_kl: `approx_kl` from the most recent pass.
         last_clip_frac: `clip_frac` from the most recent pass.
@@ -90,16 +98,20 @@ def _prepare_rollout(
     state: TrainState,
     adv_scale: AdvantageScale,
     hp: PPOHyperparams,
-    replay_get_fn,
+    replay_get_fn: Callable,
     obs_mean: jnp.ndarray,
     obs_std: jnp.ndarray,
-):
+) -> tuple[
+    TrainState, AdvantageScale, jnp.ndarray, jnp.ndarray, jnp.ndarray,
+    jnp.ndarray, jnp.ndarray, jnp.ndarray | None, dict[str, jnp.ndarray],
+]:
     """Dequeues a rollout, computes GAE, and flattens it to a transition batch.
 
     Returns:
         `(state, adv_scale, norm_obs, pre_actions, old_log_probs, returns_t,
-        adv_t, rollout_stats)` — every tensor flat over `(env, time)` and trimmed
-        to the GAE horizon, so `_ppo_grad_steps` shuffles transitions.
+        adv_t, teacher_actions, rollout_stats)` — every tensor flat over
+        `(env, time)` and trimmed to the GAE horizon, so `_ppo_grad_steps`
+        shuffles transitions. `teacher_actions` is None without a teacher.
     """
     state.buffer_state, data = replay_get_fn(state.buffer_state)
     data = getattr(data, "experience", data)
@@ -127,23 +139,20 @@ def _prepare_rollout(
 
     residual_var = jnp.var(returns_t - v_t)
 
-    # Flattened over `(env, time)` so the update's minibatches are draws from the
-    # rollout's TRANSITIONS: permuting the env axis alone hands each minibatch
-    # whole trajectories, every step of which shares a start state and a policy.
-    # The policy tensors are sliced to the GAE horizon here rather than in the
-    # losses, so one permutation serves every leaf.
-    def flat(x):
+    # Flattened over `(env, time)` so minibatches draw transitions, not whole
+    # trajectories that share a start state.
+    def flat(x: jnp.ndarray) -> jnp.ndarray:
         return x[:, :-1].reshape((-1,) + x.shape[2:])
 
     norm_obs = flat(norm_obs)
     pre_actions = flat(data.pre_action)
     old_log_probs = flat(data.log_probs)
+    teacher_actions = jax.tree.map(flat, data.teacher_action)
     returns_t = returns_t.reshape(-1)
     adv_t = adv_t.reshape(-1)
 
-    # Normalizing by this rollout's own spread rescales a rollout with no
-    # reward in it to unit variance, so PPO takes a full trust-region step on
-    # value-function noise.
+    # Not this rollout's own spread: that scales a rewardless rollout's noise up
+    # to a full trust-region step.
     centered = adv_t - jnp.mean(adv_t)
     decay = hp.adv_norm_decay
     mean_sq = decay * adv_scale.mean_sq[...] + (1.0 - decay) * jnp.mean(
@@ -173,11 +182,14 @@ def _prepare_rollout(
         old_log_probs,
         returns_t,
         adv_t,
+        teacher_actions,
         rollout_stats,
     )
 
 
-def _clip_jointly(grads, max_norm):
+def _clip_jointly(
+    grads: tuple[nnx.State, nnx.State], max_norm: float
+) -> tuple[nnx.State, nnx.State]:
     """Scales a tuple of gradient trees by ONE global norm."""
     if not max_norm:
         return grads
@@ -195,9 +207,10 @@ def _ppo_grad_step(
     old_log_probs: jnp.ndarray,
     returns_t: jnp.ndarray,
     adv_t: jnp.ndarray,
+    teacher_actions: Optional[jnp.ndarray] = None,
     *,
     hp: PPOHyperparams,
-):
+) -> tuple[jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray]]:
     """Executes a single minibatch gradient step for actor and critic networks."""
     (actor_loss, aux), actor_grads = nnx.value_and_grad(
         ppo_loss_fn, has_aux=True
@@ -211,14 +224,16 @@ def _ppo_grad_step(
         entropy_coef=hp.entropy_coef,
         key=key,
     )
+    actor_loss, aux, actor_grads = imitate_teacher(
+        state, norm_obs, teacher_actions, actor_loss, aux, actor_grads,
+    )
     critic_loss, critic_grads = nnx.value_and_grad(ppo_critic_loss_fn)(
         state.critic,
         observations=norm_obs,
         returns=returns_t,
     )
 
-    # Both gradients before either update, so the clip below sees the same pair
-    # the reference's single backward pass produces.
+    # Both gradients before either update, as one backward pass would give.
     actor_grads, critic_grads = _clip_jointly(
         (actor_grads, critic_grads), hp.max_grad_norm
     )
@@ -228,13 +243,13 @@ def _ppo_grad_step(
     return actor_loss, critic_loss, aux
 
 
-def _init_grad_stats() -> GradStats:
+def _init_grad_stats(aux_keys: Iterable[str]) -> GradStats:
     f0, i0 = jnp.zeros((), jnp.float32), jnp.zeros((), jnp.int32)
     return GradStats(
         steps=i0,
         actor_loss_sum=f0,
         critic_loss_sum=f0,
-        aux_sums={key: f0 for key in _AUX_KEYS},
+        aux_sums={key: f0 for key in aux_keys},
         early_stops=i0,
         last_approx_kl=f0,
         last_clip_frac=f0,
@@ -255,7 +270,7 @@ def _step_minibatch(carry: StepCarry, mb_data: tuple, hp: PPOHyperparams) -> Ste
         steps=stats.steps + 1,
         actor_loss_sum=stats.actor_loss_sum + actor_loss,
         critic_loss_sum=stats.critic_loss_sum + critic_loss,
-        aux_sums={key: stats.aux_sums[key] + aux[key] for key in _AUX_KEYS},
+        aux_sums={key: total + aux[key] for key, total in stats.aux_sums.items()},
         early_stops=stats.early_stops + trip.astype(jnp.int32),
         last_approx_kl=approx_kl,
         last_clip_frac=clip_frac,
@@ -278,17 +293,20 @@ def _ppo_grad_steps(
     adv_t: jnp.ndarray,
     hp: PPOHyperparams,
     minibatch_size: int,
-):
+    teacher_actions: Optional[jnp.ndarray] = None,
+) -> tuple[jnp.ndarray, LearningOutput]:
     """Runs full minibatch epoch schedules for a prepared rollout on-device."""
-    rollout = (norm_obs, pre_actions, old_log_probs, returns_t, adv_t)
+    rollout = (
+        norm_obs, pre_actions, old_log_probs, returns_t, adv_t, teacher_actions,
+    )
     init_carry = StepCarry(
         state=state,
         rng=key,
         stopped=jnp.bool_(False),
-        stats=_init_grad_stats(),
+        stats=_init_grad_stats((*_AUX_KEYS, *state.imitation_keys)),
     )
 
-    def epoch_fn(carry: StepCarry, _):
+    def epoch_fn(carry: StepCarry, _: None) -> tuple[StepCarry, None]:
         def run_epoch(c: StepCarry) -> StepCarry:
             c_rng, perm_key = jax.random.split(c.rng)
             perm = jax.random.permutation(perm_key, norm_obs.shape[0])
@@ -300,7 +318,9 @@ def _ppo_grad_steps(
                 rollout,
             )
 
-            def minibatch_fn(mb_carry: StepCarry, mb_data: tuple):
+            def minibatch_fn(
+                mb_carry: StepCarry, mb_data: tuple
+            ) -> tuple[StepCarry, None]:
                 out_carry = jax.lax.cond(
                     mb_carry.stopped,
                     lambda c: c,
@@ -343,8 +363,7 @@ class PPO(Agent):
     hyperparams_cls = PPOHyperparams
     derived_hyperparams = frozenset({"steps_between_updates"})
     freeze_obs_norm_per_chunk = True
-    # `max_grad_norm` is one norm over the actor and the critic together, as the
-    # reference has it; `_clip_jointly` applies it and the optimizers carry none.
+    # `max_grad_norm` is one norm over actor and critic together.
     joint_grad_clip = True
 
     def __init__(
@@ -353,15 +372,17 @@ class PPO(Agent):
         env_action_size: int,
         action_low: jnp.ndarray,
         action_high: jnp.ndarray,
-        actor_config: dict,
-        critic_config: dict,
-        memory_config: dict,
+        actor_config: DictConfig,
+        critic_config: DictConfig,
+        memory_config: DictConfig,
         *,
-        hyperparams: PPOHyperparams = None,
-        actor_optimizer_config: dict = None,
-        critic_optimizer_config: dict = None,
-    ):
+        hyperparams: PPOHyperparams | DictConfig | None = None,
+        actor_optimizer_config: DictConfig | None = None,
+        critic_optimizer_config: DictConfig | None = None,
+        env_task_counts: Sequence[int] | None = None,
+    ) -> None:
         self.hp = build_hyperparams(type(self).hyperparams_cls, hyperparams)
+        self._bind_tasks(env_task_counts)
 
         actor = hydra.utils.instantiate(actor_config)
         critic = hydra.utils.instantiate(critic_config)
@@ -381,9 +402,7 @@ class PPO(Agent):
             steps_between_updates=self.sample_sequence_length * int(self.batch_size),
         )
 
-        # A minibatch is a draw from the rollout's TRANSITIONS, not from its
-        # trajectories, and GAE spends the last step of every trajectory on the
-        # bootstrap — so the pool is `envs * (T - 1)` wide, not `envs`.
+        # GAE spends each trajectory's last step on the bootstrap.
         self.rollout_transitions = int(self.batch_size) * (
             self.sample_sequence_length - 1
         )
@@ -421,14 +440,14 @@ class PPO(Agent):
     def select_action(
         self,
         observation: jnp.ndarray,
-        key: jax.Array = None,
+        key: jax.Array | None = None,
         evaluate: bool = False,
         *,
-        actor: nnx.Module = None,
-        obs_stats=None,
-        noise_module: nnx.Module = None,
-        critic: nnx.Module = None,
-    ) -> tuple[jnp.ndarray, jnp.ndarray, dict]:
+        actor: nnx.Module | None = None,
+        obs_stats: ObsStats | None = None,
+        noise_module: nnx.Module | None = None,
+        critic: nnx.Module | None = None,
+    ) -> tuple[jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray]]:
         """Selects an action and records behavior policy log probabilities and value estimates."""
         del noise_module
         if self.hp.normalize_observations:
@@ -455,11 +474,11 @@ class PPO(Agent):
             },
         )
 
-    def freeze_acting_norm(self):
+    def freeze_acting_norm(self) -> ObsStats:
         """Pins normalization statistics for the current rollout chunk."""
         return self._frozen_obs_stats()
 
-    def _frozen_obs_stats(self):
+    def _frozen_obs_stats(self) -> ObsStats:
         """Returns the cached snapshot of observation statistics for the current rollout."""
         if self._obs_stats_snapshot is None:
             self._obs_stats_snapshot = jax.tree.map(
@@ -467,7 +486,7 @@ class PPO(Agent):
             )
         return self._obs_stats_snapshot
 
-    def _frozen_obs_norm(self):
+    def _frozen_obs_norm(self) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Computes and caches mean and standard deviation arrays from the frozen snapshot."""
         if self._obs_norm is None:
             self._obs_norm = obs_mean_std(
@@ -486,7 +505,9 @@ class PPO(Agent):
         self._last_update_boundary = boundary
         return True
 
-    def _compile_and_run(self, agent_rng: jax.Array, target_steps: int):
+    def _compile_and_run(
+        self, agent_rng: jax.Array, target_steps: int
+    ) -> tuple[int, LearningOutput]:
         """Trains on the pending queue rollout using PPO loss objectives."""
         del target_steps
         obs_mean, obs_std = self._frozen_obs_norm()
@@ -499,6 +520,7 @@ class PPO(Agent):
             old_log_probs,
             returns_t,
             adv_t,
+            teacher_actions,
             rollout_stats,
         ) = _prepare_rollout(
             self.state,
@@ -522,10 +544,9 @@ class PPO(Agent):
             adv_t,
             self.hp,
             self.minibatch_size,
+            teacher_actions,
         )
-        # The one sync on the learning path, and unavoidable: the trust region
-        # decided this count on device, and every host-side consumer of it —
-        # the trainer's running total, the diagnostics weighting — is an int.
+        # The one sync on the learning path: the count is decided on device.
         return steps_taken.item(), dataclasses.replace(
             output, diagnostics={**output.diagnostics, **rollout_stats}
         )
@@ -534,7 +555,9 @@ class PPO(Agent):
         """Returns extra stateful modules outside `TrainState` to checkpoint."""
         return {"adv_scale": self.adv_scale}
 
-    def _apply_extra_state(self, extra_state) -> None:
+    def _apply_extra_state(
+        self, extra_state: tuple[jnp.ndarray, jnp.ndarray]
+    ) -> None:
         self.last_approx_kl, self.last_clip_frac = extra_state
 
     def pop_diagnostics(self, env_steps: int = 0) -> dict:

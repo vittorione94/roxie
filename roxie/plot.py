@@ -18,8 +18,11 @@ wandb was enabled — so the figure never depends on a network round-trip.
 """
 
 import argparse
+from collections.abc import Iterable, Sequence
+
 import pandas as pd
 import matplotlib.pyplot as plt
+from matplotlib.axes import Axes
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, PathPatch
 from matplotlib.path import Path as MplPath
@@ -28,6 +31,9 @@ from pathlib import Path
 
 
 LOG_NAME = "log.csv"
+
+# Each task's runs, by `(agent, cell)`.
+Grid = dict[str, dict[tuple[str, str], pd.DataFrame]]
 
 
 def run_label(csv_path: Path, root: Path | None = None) -> str:
@@ -48,7 +54,7 @@ def run_label(csv_path: Path, root: Path | None = None) -> str:
     return csv_path.stem
 
 
-def discover_runs(paths):
+def discover_runs(paths: Iterable[str | Path]) -> list[tuple[str, Path]]:
     """Expand the given files/directories into (label, csv_path) pairs.
 
     Directories are searched recursively for ``log.csv`` files; plain files are
@@ -89,7 +95,9 @@ def discover_runs(paths):
     return runs
 
 
-def wallclock_unit(runs):
+def wallclock_unit(
+    runs: Sequence[tuple[str, pd.DataFrame]]
+) -> tuple[str, float]:
     """Pick a wall-clock unit ('s' / 'min' / 'h') that suits the longest run.
 
     Returns ``(name, divisor)``; runs without a ``sys/time/total_s`` column are
@@ -106,7 +114,7 @@ def wallclock_unit(runs):
     return 'seconds', 1.0
 
 
-def load_runs(paths):
+def load_runs(paths: Iterable[str | Path]) -> list[tuple[str, pd.DataFrame]]:
     """Load each discovered CSV into a (label, DataFrame) pair, skipping unreadable ones."""
     runs = []
     for label, csv_path in discover_runs(paths):
@@ -120,40 +128,29 @@ def load_runs(paths):
     return runs
 
 
-# Which task IMPLEMENTATION a cell steps — the axis the figure must not
-# collapse. The playground cells share one set of XMLs, so overlaying them IS a
-# parity check; EnvPool steps dm_control's own C++ physics off a different XML,
-# and the two disagree on integrator (9 of 25 tasks) and sim dt (8). So a
-# cross-suite score gap tangles physics with algorithm, and each suite gets its
-# own figure.
+# Which task implementation a cell steps; cells sharing one overlay as a parity
+# check.
 CELL_SUITE = {
     "warp_gpu": "playground",
     "mjx_gpu": "playground",
     "mjx_cpu": "playground",
-    "envpool_cpu": "dm_control",
-    "mjbatch_cpu": "mjbatch",
+    "batch_cpu": "playground",
 }
 
-# Named in each figure's subtitle.
 SUITE_PHYSICS = {
     "playground": "mujoco_playground XMLs, MJX-tuned solver settings",
-    "dm_control": "dm_control XMLs, native MuJoCo",
-    "mjbatch": "dm_control XMLs, native MuJoCo, batched rollout",
 }
 
 DEVICE_LABEL = {"cpu": "CPU", "gpu": "GPU"}
 
-# Named in the speed figure's legend, where the series is the backend cell.
 CELL_LABEL = {
-    "envpool_cpu": "EnvPool (CPU)",
-    "mjbatch_cpu": "mjbatch (CPU)",
+    "batch_cpu": "mujoco.batch (CPU)",
     "warp_gpu": "mujoco_warp (GPU)",
     "mjx_gpu": "MJX (GPU)",
     "mjx_cpu": "MJX (CPU)",
 }
 
-# The rate the speed figure reports, so a run that has not reached the budget is
-# still comparable rather than silently reading as cheap.
+# Rates are per this many steps, so a run short of the budget stays comparable.
 RATE_STEPS = 1e8
 
 THEMES = {
@@ -167,10 +164,8 @@ THEMES = {
     },
 }
 
-# Colour identifies the agent and so does the dash: the second encoding is what
-# keeps the dark-mode green/yellow pair (all-pairs CVD ΔE 6.9, inside the 6–8
-# band that is legal only with secondary encoding) apart, and what survives a
-# greyscale print.
+# The dash is a second encoding: the dark-mode green/yellow pair is only CVD
+# ΔE 6.9 apart on colour, and dashes survive a greyscale print.
 AGENT_COLORS = {
     "light": {"ddpg": "#2a78d6", "td3": "#eda100", "d4pg": "#e87ba4", "td4": "#008300",
               "sac": "#eb6834", "mpo": "#1baf7a", "ppo": "#4a3aa7"},
@@ -183,16 +178,12 @@ AGENT_DASH = {
     "sac": (), "mpo": (5.0, 1.8), "ppo": (1.5, 1.5),
 }
 
-# Seven curves cannot share one panel: the palette clears its all-pairs CVD and
-# normal-vision floors at four series and no further, and no re-ordering of the
-# eight documented hues changes that. The split is by policy class, so a panel
-# is also a like-for-like comparison.
+# At most four series per panel: past that the palette fails its CVD floors.
 FAMILIES = [
     ("deterministic policy", ["ddpg", "td3", "d4pg", "td4"]),
     ("stochastic policy", ["sac", "mpo", "ppo"]),
 ]
 
-# The caption over each half of a release figure, in row order.
 BLOCK_CAPTIONS = {
     "steps": "sample efficiency — return against environment steps",
     "time": "compute efficiency — return against wall-clock time",
@@ -208,14 +199,14 @@ def cell_device(cell: str) -> str:
     return "gpu" if cell.endswith("_gpu") else "cpu"
 
 
-def split_groups(grid):
+def split_groups(grid: Grid) -> list[tuple[tuple[str, str], Grid]]:
     """``[((suite, device), subgrid), ...]`` — the grid partitioned into figures.
 
     Suite is the task implementation and device is where the run executed. Both
     have to split: overlaying two physics models hides an algorithm gap behind a
     physics one, and overlaying two devices puts fourteen curves in a panel.
     """
-    groups: dict[tuple[str, str], dict] = {}
+    groups: dict[tuple[str, str], Grid] = {}
     for task, cells in grid.items():
         for (agent, cell), df in cells.items():
             key = (CELL_SUITE.get(cell, cell), cell_device(cell))
@@ -223,24 +214,24 @@ def split_groups(grid):
     return sorted(groups.items())
 
 
-def group_output(stem: str, suite: str, device: str, theme: str) -> str:
+def group_output(stem: str | Path, suite: str, device: str, theme: str) -> str:
     """``images/release`` -> ``images/release-dm_control-cpu-dark.png``."""
     path = Path(stem)
     parts = [path.name, suite, device] + ([theme] if theme == "dark" else [])
     return str(path.with_name("-".join(parts) + ".png"))
 
 
-def discover_grid(root: Path):
+def discover_grid(root: Path) -> Grid:
     """Walk a release tree into {task: {(agent, cell): DataFrame}}.
 
     Expects ``<root>/<task>/<cell>/<agent>/<stamp>/log.csv``, which is the
-    layout `experiments/dmc/bench/dmc.yaml` gives `hydra.run.dir`. When an arm
+    layout `experiments/release/bench/release.yaml` gives `hydra.run.dir`. When an arm
     was run more than once (a resume, a re-run), the LAST timestamp wins — the
     tree is sorted, and a later stamp is the later attempt — and the dropped
     stamps are named on stdout, because a re-run at a changed config is exactly
     what that rule silently resolves.
     """
-    grid: dict[str, dict[tuple[str, str], pd.DataFrame]] = {}
+    grid: Grid = {}
     stamps: dict[tuple[str, str, str], list[str]] = {}
     for csv_path in sorted(root.rglob(LOG_NAME)):
         rel = csv_path.parent.relative_to(root).parts
@@ -263,19 +254,19 @@ def discover_grid(root: Path):
     return grid
 
 
-def final_score(df) -> float:
+def final_score(df: pd.DataFrame) -> float:
     """The mean of the last `FINAL_EVALS` evaluations, not the last one alone."""
     return float(df["test/score"].tail(FINAL_EVALS).mean())
 
 
-def _axis_series(df, axis: str):
+def _axis_series(df: pd.DataFrame, axis: str) -> tuple[pd.Series, str]:
     """``(x, label, limit)`` for one run on either the step or the wall-clock axis."""
     if axis == "steps":
         return df["steps"] / 1e6, "environment steps (millions)"
     return df["sys/time/total_s"] / 3600.0, "wall-clock (hours)"
 
 
-def _style_axes(ax, tokens):
+def _style_axes(ax: Axes, tokens: dict[str, str]) -> None:
     ax.set_facecolor(tokens["surface"])
     ax.grid(True, linewidth=0.6, color=tokens["grid"])
     ax.set_axisbelow(True)
@@ -287,7 +278,11 @@ def _style_axes(ax, tokens):
                    width=0.8, color=tokens["axis"])
 
 
-def _place_labels(ax, entries, tokens):
+def _place_labels(
+    ax: Axes,
+    entries: Sequence[tuple[float, str, str, float]],
+    tokens: dict[str, str],
+) -> None:
     """Direct-label each curve at its end, pushed apart so the text never overlaps.
 
     Entries are `(y, agent, colour, x_fraction)`. The label sits in the gutter
@@ -316,7 +311,9 @@ def _place_labels(ax, entries, tokens):
                 transform=gutter, color=tokens["secondary"], clip_on=False)
 
 
-def plot_release(grid, output: str, suite: str, device: str, theme: str):
+def plot_release(
+    grid: Grid, output: str, suite: str, device: str, theme: str
+) -> None:
     """One release figure: a column per task, the step axis over the clock axis.
 
     Two captioned halves separated by a rule — the two policy families on
@@ -335,8 +332,7 @@ def plot_release(grid, output: str, suite: str, device: str, theme: str):
 
     half = len(rows) // 2
     fig = plt.figure(figsize=(3.7 * len(tasks), 2.55 * len(rows) + 0.75))
-    # A spacer row rather than a uniform hspace: the gap between the halves has
-    # to be wider than the gap inside one, and hspace cannot vary per row.
+    # A spacer row widens the gap between halves; hspace cannot vary per row.
     ratios = [1.0] * half + [0.24] + [1.0] * half
     spec = fig.add_gridspec(len(rows) + 1, len(tasks), height_ratios=ratios)
     axs = [[fig.add_subplot(spec[r if r < half else r + 1, c])
@@ -362,8 +358,7 @@ def plot_release(grid, output: str, suite: str, device: str, theme: str):
                 drawn.add(agent)
                 x, xlabel = _axis_series(df, axis)
                 raw = df["test/score"]
-                # The eval is ten episodes, so a single point swings; the band
-                # behind the line is what shows that rather than hiding it.
+                # A ten-episode eval swings, so the raw curve stays behind.
                 line = raw.rolling(SMOOTH_WINDOW, center=True, min_periods=1).mean()
                 style = dict(color=colors[agent], linewidth=1.9,
                              dashes=AGENT_DASH[agent] or (1, 0),
@@ -401,8 +396,7 @@ def plot_release(grid, output: str, suite: str, device: str, theme: str):
     # The end labels live outside the axes, which tight_layout cannot see.
     fig.subplots_adjust(wspace=0.36)
 
-    # Offsets in inches, not figure fractions: the grid is two rows per half at
-    # any task count, but the figure's height is not.
+    # Offsets in inches, not figure fractions: the figure's height varies.
     left = axs[0][0].get_position().x0
     right = axs[0][-1].get_position().x1
     captions = []
@@ -413,8 +407,7 @@ def plot_release(grid, output: str, suite: str, device: str, theme: str):
         captions.append(y)
         fig.text(left, y, BLOCK_CAPTIONS[axis].upper(), fontsize=8.5,
                  fontweight="bold", color=tokens["secondary"], va="bottom")
-    # Centred in the band that is actually empty, which starts under the upper
-    # half's x-label — an offset from the axes box lands too high by its height.
+    # Centred below the upper half's x-label, not its axes box (lands high).
     fig.canvas.draw()
     label = axs[half - 1][0].xaxis.get_label().get_window_extent(
         fig.canvas.get_renderer()).transformed(fig.transFigure.inverted())
@@ -422,9 +415,8 @@ def plot_release(grid, output: str, suite: str, device: str, theme: str):
     fig.add_artist(Line2D([left, right], [rule_y, rule_y], color=tokens["axis"],
                           linewidth=0.9, zorder=0))
 
-    # Stacked up from the first caption rather than down from the figure top:
-    # the panel grid is two rows for a one-family group and four for two, and a
-    # header pinned to the top leaves a hole above the grid at the short height.
+    # Stacked up from the first caption: the grid height varies, and a header
+    # pinned to the figure top leaves a hole above a short grid.
     cells_seen = {cell for c in grid.values() for _, cell in c}
     backend = (CELL_LABEL.get(next(iter(cells_seen)), suite)
                if len(cells_seen) == 1 else DEVICE_LABEL[device])
@@ -442,7 +434,14 @@ def plot_release(grid, output: str, suite: str, device: str, theme: str):
     print(f"Wrote {output}")
 
 
-def _rounded_barh(ax, y, width, height, color, radius_frac=0.45):
+def _rounded_barh(
+    ax: Axes,
+    y: float,
+    width: float,
+    height: float,
+    color: str,
+    radius_frac: float = 0.45,
+) -> None:
     """A horizontal bar with its value end rounded and its baseline end square."""
     r = min(height * radius_frac, abs(width))
     verts = [(0, y - height / 2), (width - r, y - height / 2)]
@@ -456,7 +455,7 @@ def _rounded_barh(ax, y, width, height, color, radius_frac=0.45):
                            zorder=3))
 
 
-def plot_speed(grid, output: str, theme: str):
+def plot_speed(grid: Grid, output: str, theme: str) -> None:
     """Wall-clock per 100M environment steps, per agent, backend against backend.
 
     A rate rather than a total, because a run that has not reached the step
@@ -494,8 +493,7 @@ def plot_speed(grid, output: str, theme: str):
     _style_axes(ax, tokens)
     ax.grid(False, axis="y")
 
-    # A cell keeps its slot whether or not it ran this agent, so the groups stay
-    # aligned down the chart instead of recentring per row.
+    # A cell keeps its slot even where it did not run, so groups stay aligned.
     bar_h = min(0.27, 0.82 / len(cells))
     pitch = bar_h + 0.05
     span = max(v for values in rates.values() for v in values)
@@ -552,7 +550,7 @@ def plot_speed(grid, output: str, theme: str):
     print(f"Wrote {output}")
 
 
-def write_table(grid, output: str):
+def write_table(grid: Grid, output: str) -> None:
     """The table view the low-contrast palette slots owe the reader."""
     tasks = sorted(grid)
     agents = [a for _, family in FAMILIES for a in family]
@@ -589,7 +587,7 @@ def write_table(grid, output: str):
     print(f"Wrote {output}")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Generate learning curves from one or more run log CSVs.")
     parser.add_argument("--csv-path", "--path", dest="csv_path", required=True, nargs="+", type=str,
                         help="Path(s) to log.csv files and/or directories, which are searched "
@@ -608,7 +606,7 @@ def main():
     args = parser.parse_args()
 
     if args.grid:
-        grid: dict[str, dict[tuple[str, str], pd.DataFrame]] = {}
+        grid: Grid = {}
         for raw in args.csv_path:
             for task, cells in discover_grid(Path(raw)).items():
                 grid.setdefault(task, {}).update(cells)

@@ -1,11 +1,25 @@
 """Actor loss functions for policy optimization algorithms."""
 
+from typing import TYPE_CHECKING
+
 import jax
 import jax.numpy as jnp
 import rlax
+from jax.typing import DTypeLike
 
 from roxie.losses.critic_losses import soft_clipped_double_q
+from roxie.models.actors import (
+    ClippedNormal,
+    DeterministicActor,
+    StochasticActor,
+    deterministic_action,
+)
+from roxie.models.critics import DistributionalQCritic, QCritic, TwinCritic
 from roxie.utils.math import scale_to_env
+
+if TYPE_CHECKING:
+    from roxie.agents.mpo import MPODualParams
+    from roxie.agents.sac import LogAlpha
 
 PRE_ACTIVATION_THRESHOLD = 1.0
 _MAX_LOG_RATIO = 20.0
@@ -39,13 +53,20 @@ ACTOR_DIAGNOSTIC_KEYS = (
 )
 
 
-def skipped_actor_aux(dtype, *extra_keys) -> dict:
+def skipped_actor_aux(
+    dtype: DTypeLike, *extra_keys: str
+) -> dict[str, jnp.ndarray]:
     """Generates a zero-filled diagnostic dictionary for skipped policy update steps."""
     zero = jnp.array(0.0, dtype=dtype)
     return {key: zero for key in (*ACTOR_DIAGNOSTIC_KEYS, *extra_keys)}
 
 
-def actor_aux(actions, pre_activation, actor_q, **extra) -> dict:
+def actor_aux(
+    actions: jnp.ndarray,
+    pre_activation: jnp.ndarray,
+    actor_q: jnp.ndarray,
+    **extra: jnp.ndarray,
+) -> dict[str, jnp.ndarray]:
     """Computes policy saturation and Q-value diagnostics for actor logging."""
     abs_u = jnp.abs(pre_activation)
     return {
@@ -58,14 +79,30 @@ def actor_aux(actions, pre_activation, actor_q, **extra) -> dict:
     }
 
 
+def dagger_loss_fn(
+    actor_model: DeterministicActor | StochasticActor,
+    observations: jnp.ndarray,
+    teacher_actions: jnp.ndarray,
+) -> jnp.ndarray:
+    """Computes the mean squared error to the teacher's actions, both in [-1, 1]."""
+    output = actor_model(observations)
+    # A `ClippedNormal`'s mean has no gradient out of bounds, so a student that
+    # overshot would never come back.
+    actions = (
+        output.loc if isinstance(output, ClippedNormal)
+        else deterministic_action(output)
+    )
+    return jnp.mean(jnp.square(actions - teacher_actions))
+
+
 def ddpg_actor_loss_fn(
-    actor_model,
-    critic_model,
-    samples,
-    action_low,
-    action_high,
-    pre_activation_coef,
-):
+    actor_model: DeterministicActor,
+    critic_model: QCritic,
+    samples: dict[str, jnp.ndarray | None],
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+    pre_activation_coef: float,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the DDPG deterministic policy gradient loss with pre-activation penalty."""
     obs = samples["observations"]
     actions, pre_activation = actor_model.forward(obs)
@@ -78,13 +115,13 @@ def ddpg_actor_loss_fn(
 
 
 def d4pg_actor_loss_fn(
-    actor_model,
-    critic_model,
-    samples,
-    action_low,
-    action_high,
-    pre_activation_coef,
-):
+    actor_model: DeterministicActor,
+    critic_model: DistributionalQCritic,
+    samples: dict[str, jnp.ndarray | None],
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+    pre_activation_coef: float,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the D4PG actor loss by maximizing expected return over categorical Q-atoms."""
     obs = samples["observations"]
     actions, pre_activation = actor_model.forward(obs)
@@ -98,13 +135,13 @@ def d4pg_actor_loss_fn(
 
 
 def td3_actor_loss_fn(
-    actor_model,
-    twin_critic,
-    samples,
-    action_low,
-    action_high,
-    pre_activation_coef,
-):
+    actor_model: DeterministicActor,
+    twin_critic: TwinCritic,
+    samples: dict[str, jnp.ndarray | None],
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+    pre_activation_coef: float,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the TD3 delayed actor loss against the first critic head."""
     obs = samples["observations"]
     actions, pre_activation = actor_model.forward(obs)
@@ -117,13 +154,13 @@ def td3_actor_loss_fn(
 
 
 def td4_actor_loss_fn(
-    actor_model,
-    twin_critic,
-    samples,
-    action_low,
-    action_high,
-    pre_activation_coef,
-):
+    actor_model: DeterministicActor,
+    twin_critic: TwinCritic,
+    samples: dict[str, jnp.ndarray | None],
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+    pre_activation_coef: float,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the TD4 actor loss over the first head of a twin distributional critic."""
     obs = samples["observations"]
     actions, pre_activation = actor_model.forward(obs)
@@ -139,19 +176,17 @@ def td4_actor_loss_fn(
 
 
 def ppo_loss_fn(
-    actor_model,
-    observations,
-    pre_actions,
-    old_log_probs,
-    advantages,
-    clip_epsilon,
-    entropy_coef,
-    key
-):
+    actor_model: StochasticActor,
+    observations: jnp.ndarray,
+    pre_actions: jnp.ndarray,
+    old_log_probs: jnp.ndarray,
+    advantages: jnp.ndarray,
+    clip_epsilon: float,
+    entropy_coef: float,
+    key: jax.Array,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the PPO clipped surrogate actor loss and diagnostic metrics."""
-    # Every argument arrives flat over `(env, time)` and already trimmed to the
-    # GAE horizon — `_prepare_rollout` slices and flattens once, so that a single
-    # permutation can shuffle transitions rather than whole trajectories.
+    # Arguments arrive flattened over `(env, time)`, trimmed to the GAE horizon.
     distribution = actor_model(observations)
     logp_new = distribution.log_prob_from_pre(pre_actions)
 
@@ -191,15 +226,15 @@ def ppo_loss_fn(
 
 
 def sac_actor_loss_fn(
-    actor_model,
-    twin_critic,
-    alpha,
-    samples,
-    key,
-    action_low,
-    action_high,
-    twin_q_weight,
-):
+    actor_model: StochasticActor,
+    twin_critic: TwinCritic,
+    alpha: jnp.ndarray,
+    samples: dict[str, jnp.ndarray | None],
+    key: jax.Array,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+    twin_q_weight: float,
+) -> tuple[jnp.ndarray, tuple[jnp.ndarray, dict[str, jnp.ndarray]]]:
     """Computes the Soft Actor-Critic reparameterized policy loss."""
     obs = samples["observations"]
     distribution = actor_model(obs)
@@ -220,19 +255,19 @@ def sac_actor_loss_fn(
 
 
 def mpo_actor_loss_fn(
-    actor_model,
-    dual_params,
-    target_actor_model,
-    critic_model,
-    samples,
-    key,
-    num_action_samples,
-    epsilon,
-    epsilon_mean,
-    epsilon_stddev,
-    action_low,
-    action_high,
-):
+    actor_model: StochasticActor,
+    dual_params: "MPODualParams",
+    target_actor_model: StochasticActor,
+    critic_model: QCritic,
+    samples: dict[str, jnp.ndarray | None],
+    key: jax.Array,
+    num_action_samples: int,
+    epsilon: float,
+    epsilon_mean: float,
+    epsilon_stddev: float,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Computes the MPO policy improvement loss (E-step and M-step)."""
     obs = samples["observations"]
 
@@ -242,8 +277,7 @@ def mpo_actor_loss_fn(
     )
 
     actions_scaled = scale_to_env(actions, action_low, action_high)
-    obs_tiled = jnp.broadcast_to(obs, (num_action_samples,) + obs.shape)
-    q_values = critic_model(obs_tiled, actions_scaled)
+    q_values = critic_model(obs, actions_scaled)
     q_values = jax.lax.stop_gradient(jnp.squeeze(q_values, axis=-1))
 
     online_dist = actor_model(obs)
@@ -305,7 +339,9 @@ def mpo_actor_loss_fn(
     return jnp.mean(loss), aux
 
 
-def sac_alpha_loss_fn(log_alpha_module, log_probs, target_entropy):
+def sac_alpha_loss_fn(
+    log_alpha_module: "LogAlpha", log_probs: jnp.ndarray, target_entropy: float
+) -> jnp.ndarray:
     """Computes the loss for tuning the Soft Actor-Critic entropy temperature alpha."""
     alpha = jnp.exp(log_alpha_module.log_alpha[...])
     return -jnp.mean(alpha * (jax.lax.stop_gradient(log_probs) + target_entropy))

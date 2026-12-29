@@ -4,7 +4,7 @@ import dataclasses
 import typing
 from typing import Optional
 
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 _COERCIBLE = (bool, int, float)
 
@@ -38,7 +38,7 @@ class AgentHyperparams:
     obs_norm_clip: Optional[float] = 5.0
     obs_norm_eps: float = 1e-8
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Coerces primitive fields to their declared type hints."""
         hints = typing.get_type_hints(type(self))
         for field in dataclasses.fields(self):
@@ -169,7 +169,7 @@ class PPOHyperparams(AgentHyperparams):
     num_minibatches: int = 1
     adv_norm_decay: float = 0.99
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Coerces target_kl to float or None for negative disk representations."""
         super().__post_init__()
         if self.target_kl is not None:
@@ -178,7 +178,10 @@ class PPOHyperparams(AgentHyperparams):
                 object.__setattr__(self, "target_kl", None)
 
 
-def build_hyperparams(cls, config):
+def build_hyperparams(
+    cls: type[AgentHyperparams],
+    config: AgentHyperparams | DictConfig | dict | None,
+) -> AgentHyperparams:
     """Instantiates a hyperparameter dataclass from a dict, OmegaConf, or instance.
 
     Args:

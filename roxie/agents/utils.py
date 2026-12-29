@@ -1,6 +1,7 @@
 """Agent instantiation, optimizer creation, and replay buffer utilities."""
 
-from typing import Optional
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, Optional
 
 import flashbax
 import flax.struct as struct
@@ -9,13 +10,29 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+from flashbax.buffers.flat_buffer import TransitionSample
+from flashbax.buffers.trajectory_buffer import TrajectoryBufferSample
 from flax import nnx
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
+from roxie.agents.hyperparams import AgentHyperparams, OffPolicyHyperparams
+from roxie.losses.actor_losses import dagger_loss_fn
+from roxie.models.actors import deterministic_action
 from roxie.utils.diagnostics import DIAGNOSTIC_MAX_KEYS
+from roxie.utils.math import (
+    ObsStats,
+    finite_or_zero,
+    normalize_obs,
+    normalize_samples,
+    obs_mean_std,
+)
+from roxie.utils.memory import ReplayManager
+
+if TYPE_CHECKING:
+    from roxie.agents.agent import Agent, TrainState
 
 
-def build_agent(config, **kwargs):
+def build_agent(config: DictConfig | dict, **kwargs: Any) -> "Agent":
     """Instantiates an agent from a Hydra configuration block.
 
     Uses `_recursive_=False` to leave nested sub-blocks unbuilt so the agent
@@ -38,7 +55,12 @@ def build_agent(config, **kwargs):
     return hydra.utils.instantiate(config, _recursive_=False, **kwargs)
 
 
-def build_optimizer(config, *, learning_rate: float, max_grad_norm: float = None):
+def build_optimizer(
+    config: DictConfig | dict | None,
+    *,
+    learning_rate: float,
+    max_grad_norm: float | None = None,
+) -> optax.GradientTransformation:
     """Builds an Optax gradient transformation from a configuration dictionary.
 
     Args:
@@ -61,7 +83,11 @@ def build_optimizer(config, *, learning_rate: float, max_grad_norm: float = None
 
 
 def make_optimizer(
-    module: nnx.Module, config, *, learning_rate: float, max_grad_norm: float = None
+    module: nnx.Module,
+    config: DictConfig | dict | None,
+    *,
+    learning_rate: float,
+    max_grad_norm: float | None = None,
 ) -> nnx.Optimizer:
     """Binds a Flax NNX module to an Optax optimizer over its parameters.
 
@@ -103,7 +129,13 @@ def soft_update(target: nnx.Module, source: nnx.Module, tau: float) -> None:
     )
 
 
-def fused_grad_steps(state, key: jax.Array, n_steps: int, step_fn, extras=()):
+def fused_grad_steps(
+    state: Any,
+    key: jax.Array,
+    n_steps: int,
+    step_fn: Callable,
+    extras: Sequence[jnp.ndarray | None] = (),
+) -> tuple[Any, Any]:
     """Executes `n_steps` of a gradient step function on-device via `jax.lax.scan`.
 
     Args:
@@ -116,14 +148,14 @@ def fused_grad_steps(state, key: jax.Array, n_steps: int, step_fn, extras=()):
     Returns:
         A tuple of `(final_state, stacked_outputs)`.
     """
-    def body(carry, step_inputs):
+    def body(carry: Any, step_inputs: tuple) -> tuple[Any, Any]:
         return carry, step_fn(carry, *step_inputs)
 
     keys = jax.random.split(key, n_steps)
     return jax.lax.scan(body, state, (keys, *extras))
 
 
-def reduce_diagnostics(per_step: dict, denom) -> dict:
+def reduce_diagnostics(per_step: dict, denom: int | jnp.ndarray) -> dict:
     """Reduces stacked per-step diagnostic arrays into scalar values.
 
     Keys listed in `DIAGNOSTIC_MAX_KEYS` are reduced via max; all others are 
@@ -146,6 +178,63 @@ def reduce_diagnostics(per_step: dict, denom) -> dict:
     }
 
 
+def greedy_action(
+    actor: nnx.Module,
+    observation: jnp.ndarray,
+    obs_stats: ObsStats,
+    hp: AgentHyperparams,
+) -> jnp.ndarray:
+    """The policy's deterministic action in [-1, 1], for a raw observation."""
+    if hp.normalize_observations:
+        mean, std = obs_mean_std(obs_stats, hp.obs_norm_eps)
+        observation = normalize_obs(observation, mean, std, hp.obs_norm_clip)
+    # Own NaN scrub: `clip` would pass a NaN straight to the physics.
+    return jnp.clip(
+        finite_or_zero(deterministic_action(actor(observation))), -1.0, 1.0
+    )
+
+
+def imitate_teacher(
+    state: "TrainState",
+    observations: jnp.ndarray,
+    teacher_actions: jnp.ndarray | None,
+    actor_loss: jnp.ndarray,
+    actor_aux: dict[str, jnp.ndarray],
+    actor_grads: nnx.State,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray], nnx.State]:
+    """Blends imitation of the teacher into one actor update.
+
+    The actor then follows `w * L_RL + (1 - w) * L_DAgger`, where `w` is
+    `state.rl_weight`: 0 replaces the agent's own loss. Without a teacher the
+    update is returned as it came.
+
+    Args:
+        state: the `TrainState`, its actor not updated yet.
+        observations: the batch's observations, normalized.
+        teacher_actions: the teacher's action for each, in [-1, 1].
+        actor_loss: the agent's own actor loss.
+        actor_aux: that loss's diagnostics.
+        actor_grads: that loss's gradient.
+
+    Returns:
+        `(actor_loss, actor_aux, actor_grads)`.
+    """
+    if state.teacher is None:
+        return actor_loss, actor_aux, actor_grads
+    imitation_loss, imitation_grads = nnx.value_and_grad(dagger_loss_fn)(
+        state.actor, observations, teacher_actions
+    )
+
+    def blend(rl: jnp.ndarray, imitation: jnp.ndarray) -> jnp.ndarray:
+        return state.rl_weight * rl + (1.0 - state.rl_weight) * imitation
+
+    return (
+        blend(actor_loss, imitation_loss),
+        {**actor_aux, "imitation_loss": imitation_loss},
+        jax.tree.map(blend, actor_grads, imitation_grads),
+    )
+
+
 def network_rngs(seed: int, offset: int = 0) -> nnx.Rngs:
     """Generates parameter initialization and dropout RNGs derived from a base seed.
 
@@ -161,7 +250,12 @@ def network_rngs(seed: int, offset: int = 0) -> nnx.Rngs:
 
 @struct.dataclass
 class Transition:
-    """A single environment step transition pytree."""
+    """A single environment step transition pytree.
+
+    Attributes:
+        teacher_action: the teacher's action for `observation`, in the actor's
+            [-1, 1] units rather than the env's; None without a teacher.
+    """
     observation: jnp.ndarray
     action: jnp.ndarray
     reward: jnp.ndarray
@@ -170,6 +264,7 @@ class Transition:
     value: Optional[jnp.ndarray] = None
     pre_action: Optional[jnp.ndarray] = None
     truncation: Optional[jnp.ndarray] = None
+    teacher_action: Optional[jnp.ndarray] = None
 
 
 def transition_prototype(
@@ -206,33 +301,70 @@ def transition_prototype(
     )
 
 
-def build_replay(memory_config, n_step: int):
-    """Instantiates an off-policy replay buffer based on TD step horizon.
+def build_replay(
+    memory_config: DictConfig,
+    n_step: int,
+    prototype: Transition,
+    task_ids: np.ndarray | None = None,
+) -> ReplayManager:
+    """Builds an off-policy replay sized by the TD step horizon.
+
+    A flat buffer at `n_step` 1, a trajectory buffer above it, since n-step
+    targets need consecutive items.
 
     Args:
         memory_config: Hydra memory configuration block.
         n_step: Temporal difference step horizon.
+        prototype: the transition the buffer allocates.
+        task_ids: each world's task in a multi-task env, so the replay can
+          weight its draws by task; None for a single-task env.
 
     Returns:
-        A Flashbax flat or trajectory replay buffer instance.
+        The `ReplayManager` over the buffer.
     """
     if n_step <= 1:
-        return hydra.utils.instantiate(memory_config)
-
-    add_batch = int(memory_config.add_batch_size)
-    return flashbax.make_trajectory_buffer(
-        add_batch_size=add_batch,
+        buffer, sequence_length = hydra.utils.instantiate(memory_config), 2
+    else:
+        add_batch = int(memory_config.add_batch_size)
+        sequence_length = n_step + 1
+        buffer = flashbax.make_trajectory_buffer(
+            add_batch_size=add_batch,
+            sample_batch_size=int(memory_config.sample_batch_size),
+            sample_sequence_length=sequence_length,
+            period=1,
+            min_length_time_axis=max(
+                n_step + 1, int(memory_config.min_length) // add_batch
+            ),
+            max_length_time_axis=int(memory_config.max_length) // add_batch,
+        )
+    return ReplayManager(
+        buffer, prototype, time_axis=n_step > 1, task_ids=task_ids,
         sample_batch_size=int(memory_config.sample_batch_size),
-        sample_sequence_length=n_step + 1,
-        period=1,
-        min_length_time_axis=max(
-            n_step + 1, int(memory_config.min_length) // add_batch
-        ),
-        max_length_time_axis=int(memory_config.max_length) // add_batch,
+        sample_sequence_length=sequence_length,
     )
 
 
-def repack_samples(samples, gamma: float, n_step: int) -> dict:
+def sample_replay(
+    state: "TrainState",
+    key: jax.Array,
+    hp: OffPolicyHyperparams,
+    replay_sample_fn: Callable,
+    obs_mean: jnp.ndarray,
+    obs_std: jnp.ndarray,
+) -> dict[str, jnp.ndarray | None]:
+    """A replay batch for one gradient step, repacked and normalized."""
+    samples = replay_sample_fn(state.buffer_state, key, state.task_weights)
+    return normalize_samples(
+        repack_samples(samples, hp.gamma, hp.n_step), obs_mean, obs_std,
+        hp.obs_norm_clip, hp.normalize_observations,
+    )
+
+
+def repack_samples(
+    samples: TransitionSample | TrajectoryBufferSample,
+    gamma: float,
+    n_step: int,
+) -> dict[str, jnp.ndarray | None]:
     """Repacks Flashbax replay samples into a dictionary for loss functions.
 
     Computes $n$-step discounted returns and identifies bootstrap target states
@@ -245,7 +377,8 @@ def repack_samples(samples, gamma: float, n_step: int) -> dict:
 
     Returns:
         A dictionary containing `observations`, `actions`, `rewards`,
-        `next_observations`, and `bootstrap` discount multipliers.
+        `next_observations`, `bootstrap` discount multipliers, and
+        `teacher_actions`, None without a teacher.
     """
     exp = samples.experience
     if hasattr(exp, "first"):
@@ -256,6 +389,7 @@ def repack_samples(samples, gamma: float, n_step: int) -> dict:
             "rewards": exp.first.reward,
             "next_observations": exp.second.observation,
             "bootstrap": gamma * (1.0 - term),
+            "teacher_actions": exp.first.teacher_action,
         }
 
     n = int(n_step)
@@ -282,10 +416,13 @@ def repack_samples(samples, gamma: float, n_step: int) -> dict:
         "rewards": returns,
         "next_observations": boot_obs,
         "bootstrap": bootstrap,
+        "teacher_actions": jax.tree.map(lambda x: x[:, 0], exp.teacher_action),
     }
 
 
-def serialize_bound(x):
+def serialize_bound(
+    x: jnp.ndarray | np.ndarray | np.generic | Sequence | float
+) -> float | list:
     """Serializes array or scalar action bounds to JSON/YAML compatible floats or lists.
 
     Args:

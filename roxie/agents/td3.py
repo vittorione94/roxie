@@ -1,6 +1,7 @@
 """Twin Delayed Deep Deterministic Policy Gradient (TD3) agent."""
 
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -11,37 +12,34 @@ from roxie.agents.agent import LearningOutput, TrainState
 from roxie.agents.hyperparams import TD3Hyperparams
 from roxie.agents.utils import (
     fused_grad_steps,
+    imitate_teacher,
     reduce_diagnostics,
-    repack_samples,
+    sample_replay,
     soft_update,
 )
 from roxie.losses.actor_losses import skipped_actor_aux, td3_actor_loss_fn
 from roxie.losses.critic_losses import td3_critic_loss_fn
-from roxie.utils.math import normalize_samples, obs_mean_std
+from roxie.utils.math import obs_mean_std
 
 
 def _td3_grad_step(
     state: TrainState,
     key: jax.Array,
-    update_actor,
+    update_actor: jnp.ndarray,
     *,
     hp: TD3Hyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
     obs_mean: jnp.ndarray,
     obs_std: jnp.ndarray,
-):
+) -> tuple[
+    jnp.ndarray, jnp.ndarray, dict[str, jnp.ndarray], dict[str, jnp.ndarray],
+]:
     """Executes a single TD3 gradient step, conditionally updating policy and target networks."""
     key, noise_key = jax.random.split(key)
-    samples = replay_sample_fn(state.buffer_state, key)
-    re_packed_samples = repack_samples(samples, hp.gamma, hp.n_step)
-    re_packed_samples = normalize_samples(
-        re_packed_samples,
-        obs_mean,
-        obs_std,
-        hp.obs_norm_clip,
-        hp.normalize_observations,
+    re_packed_samples = sample_replay(
+        state, key, hp, replay_sample_fn, obs_mean, obs_std
     )
 
     (critic_loss, critic_aux), critic_grads = nnx.value_and_grad(
@@ -60,7 +58,9 @@ def _td3_grad_step(
     )
     state.critic_optimizer.update(state.critic, critic_grads)
 
-    def _actor_update(state):
+    def _actor_update(
+        state: TrainState
+    ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
         (actor_loss, actor_aux), actor_grads = nnx.value_and_grad(
             td3_actor_loss_fn, has_aux=True
         )(
@@ -71,15 +71,23 @@ def _td3_grad_step(
             action_high,
             hp.pre_activation_coef,
         )
+        actor_loss, actor_aux, actor_grads = imitate_teacher(
+            state, re_packed_samples["observations"],
+            re_packed_samples["teacher_actions"], actor_loss, actor_aux, actor_grads,
+        )
         state.actor_optimizer.update(state.actor, actor_grads)
 
         soft_update(state.target_actor, state.actor, hp.tau)
         soft_update(state.target_critic, state.critic, hp.tau)
         return actor_loss, actor_aux
 
-    def _skip_actor_update(state):
+    def _skip_actor_update(
+        state: TrainState
+    ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
         zero = jnp.array(0.0, dtype=critic_loss.dtype)
-        return zero, skipped_actor_aux(critic_loss.dtype, "pre_act_penalty")
+        return zero, skipped_actor_aux(
+            critic_loss.dtype, "pre_act_penalty", *state.imitation_keys
+        )
 
     actor_loss, actor_aux = nnx.cond(
         update_actor, _actor_update, _skip_actor_update, state
@@ -98,10 +106,10 @@ def _td3_grad_steps(
     key: jax.Array,
     n_steps: int,
     hp: TD3Hyperparams,
-    replay_sample_fn,
-    action_low: float,
-    action_high: float,
-):
+    replay_sample_fn: Callable,
+    action_low: jnp.ndarray,
+    action_high: jnp.ndarray,
+) -> LearningOutput:
     """Runs one learning pass of TD3 gradient steps via `jax.lax.scan`."""
     obs_mean, obs_std = obs_mean_std(state.obs_stats, hp.obs_norm_eps)
 
@@ -144,14 +152,16 @@ class TD3(DDPG):
 
     hyperparams_cls = TD3Hyperparams
 
-    def _compile_and_run(self, agent_rng: jax.Array, target_steps: int):
+    def _compile_and_run(
+        self, agent_rng: jax.Array, target_steps: int
+    ) -> tuple[int, LearningOutput]:
         """Runs one fused learning pass to update the agent."""
         return target_steps, _td3_grad_steps(
             self.state,
             agent_rng,
             target_steps,
             self.hp,
-            self.replay.sample,
+            self.replay.draw,
             self.action_low,
             self.action_high,
         )

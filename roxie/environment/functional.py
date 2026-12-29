@@ -11,6 +11,7 @@ from typing import Any, Callable, Generic, TypeVar
 import jax
 import numpy as np
 from gymnasium import spaces
+from numpy.typing import ArrayLike, DTypeLike
 
 StateType = TypeVar("StateType")
 ObsType = TypeVar("ObsType")
@@ -25,11 +26,24 @@ class FuncEnv(Generic[StateType, ObsType, ActType, ParamsType]):
     at least `initial`, `transition`, `observation`, `reward`, and `terminal`.
     Methods must be written for a single environment and contain no Python
     branching on traced values, as they are vmapped by the driver.
+
+    Attributes:
+        pixel_shape: `(H, W, C)` of an image leading the flat observation,
+          flattened row-major; `None` for an env without pixels. See
+          `roxie.models.vision`.
+        observation_parts: the width of each named stretch of the flat
+          observation, in order; `None` for one part, called `state`.
+        actor_reads: the parts the actor sees; `None` for all of them.
+        critic_reads: the parts the critic sees; `None` for all of them.
     """
 
     observation_space: spaces.Space
     action_space: spaces.Space
     metadata: dict[str, Any] = {"jax": True}
+    pixel_shape: tuple[int, ...] | None = None
+    observation_parts: dict[str, int] | None = None
+    actor_reads: tuple[str, ...] | None = None
+    critic_reads: tuple[str, ...] | None = None
 
     def initial(self, rng: Any, params: ParamsType | None = None) -> StateType:
         """Generates the start state of a fresh episode."""
@@ -47,6 +61,16 @@ class FuncEnv(Generic[StateType, ObsType, ActType, ParamsType]):
     ) -> ObsType:
         """Extracts the observation seen by the policy."""
         raise NotImplementedError
+
+    def teacher_observation(
+        self, state: StateType, rng: Any, params: ParamsType | None = None,
+    ) -> ObsType:
+        """Extracts what a teacher policy sees, such as privileged state.
+
+        It must lay out the `observation` of the env the teacher trained in.
+        Defaults to the student's own observation.
+        """
+        return self.observation(state, rng, params)
 
     def reward(
         self, state: StateType, action: ActType, next_state: StateType, rng: Any,
@@ -118,6 +142,7 @@ class FuncEnv(Generic[StateType, ObsType, ActType, ParamsType]):
         self.initial = func(self.initial)
         self.transition = func(self.transition)
         self.observation = func(self.observation)
+        self.teacher_observation = func(self.teacher_observation)
         self.reward = func(self.reward)
         self.terminal = func(self.terminal)
         self.truncal = func(self.truncal)
@@ -125,7 +150,12 @@ class FuncEnv(Generic[StateType, ObsType, ActType, ParamsType]):
         self.transition_info = func(self.transition_info)
 
 
-def box(low, high, shape=None, dtype=np.float32) -> spaces.Box:
+def box(
+    low: ArrayLike,
+    high: ArrayLike,
+    shape: tuple[int, ...] | None = None,
+    dtype: DTypeLike = np.float32,
+) -> spaces.Box:
     """Creates a `gymnasium.spaces.Box` tolerant of JAX arrays as bounds."""
     low = np.asarray(low, dtype=dtype)
     high = np.asarray(high, dtype=dtype)
@@ -139,7 +169,7 @@ def box(low, high, shape=None, dtype=np.float32) -> spaces.Box:
     )
 
 
-def unbounded_box(size: int, dtype=np.float32) -> spaces.Box:
+def unbounded_box(size: int, dtype: DTypeLike = np.float32) -> spaces.Box:
     """Creates an unbounded Box space of the specified size."""
     return spaces.Box(low=-np.inf, high=np.inf, shape=(int(size),), dtype=dtype)
 

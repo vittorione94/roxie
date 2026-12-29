@@ -1,11 +1,13 @@
 """Critic neural network models for value estimation."""
 
-from typing import Callable, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import jax.numpy as jnp
 from flax import nnx
 
 from roxie.models.actors import torch_linear_init
+from roxie.models.vision import vision_encoder
+from roxie.utils.math import column_ranges, read_columns
 from roxie.utils.precision import FLOAT, as_float, linear_kwargs
 
 
@@ -22,7 +24,7 @@ class MLPBlock(nnx.Module):
         use_layer_norm: bool = False,
         dropout_rate: float = 0.0,
         torch_init: bool = False,
-    ):
+    ) -> None:
         self.use_layer_norm = use_layer_norm
         self.activation_fn = activation_fn
 
@@ -72,7 +74,13 @@ class QCritic(nnx.Module):
         activation_fn: Callable = nnx.relu,
         use_layer_norm: bool = False,
         dropout_rate: float = 0.0,
-    ):
+        vision: Optional[Mapping] = None,
+        columns: Optional[Sequence[Sequence[int]]] = None,
+    ) -> None:
+        self.columns = column_ranges(columns)
+        self.encoder, in_features = vision_encoder(
+            vision, in_features, self.columns, rngs=rngs
+        )
         self.mlp = MLPBlock(
             in_features,
             features,
@@ -86,6 +94,14 @@ class QCritic(nnx.Module):
     def __call__(
         self, observations: jnp.ndarray, actions: jnp.ndarray, training: bool = False
     ) -> jnp.ndarray:
+        observations = read_columns(observations, self.columns)
+        if self.encoder is not None:
+            observations = self.encoder(observations)
+        # MPO scores `(samples, batch)` actions against `(batch,)` observations;
+        # tiling only after the encoder runs it once per image, not per sample.
+        observations = jnp.broadcast_to(
+            observations, actions.shape[:-1] + observations.shape[-1:]
+        )
         x = jnp.concatenate([observations, actions], axis=-1)
         x = self.mlp(x, training=training)
         return self.output_layer(x)
@@ -106,7 +122,9 @@ class DistributionalQCritic(nnx.Module):
         activation_fn: Callable = nnx.relu,
         use_layer_norm: bool = False,
         dropout_rate: float = 0.0,
-    ):
+        vision: Optional[Mapping] = None,
+        columns: Optional[Sequence[Sequence[int]]] = None,
+    ) -> None:
         self.v_min = float(v_min)
         self.v_max = float(v_max)
         self.num_atoms = int(num_atoms)
@@ -114,6 +132,10 @@ class DistributionalQCritic(nnx.Module):
             self.v_min, self.v_max, self.num_atoms, dtype=FLOAT
         )
 
+        self.columns = column_ranges(columns)
+        self.encoder, in_features = vision_encoder(
+            vision, in_features, self.columns, rngs=rngs
+        )
         self.mlp = MLPBlock(
             in_features,
             features,
@@ -127,6 +149,9 @@ class DistributionalQCritic(nnx.Module):
     def __call__(
         self, observations: jnp.ndarray, actions: jnp.ndarray, training: bool = False
     ) -> jnp.ndarray:
+        observations = read_columns(observations, self.columns)
+        if self.encoder is not None:
+            observations = self.encoder(observations)
         x = jnp.concatenate([observations, actions], axis=-1)
         x = self.mlp(x, training=training)
         return self.output_layer(x)
@@ -135,11 +160,13 @@ class DistributionalQCritic(nnx.Module):
 class TwinCritic(nnx.Module):
     """Dual independent critics evaluated together for clipped double-Q estimation."""
 
-    def __init__(self, critic1: nnx.Module, critic2: nnx.Module):
+    def __init__(self, critic1: nnx.Module, critic2: nnx.Module) -> None:
         self.critic1 = critic1
         self.critic2 = critic2
 
-    def __call__(self, observations: jnp.ndarray, actions: jnp.ndarray, **kwargs) -> tuple:
+    def __call__(
+        self, observations: jnp.ndarray, actions: jnp.ndarray, **kwargs: Any
+    ) -> tuple[jnp.ndarray, jnp.ndarray]:
         q1 = self.critic1(observations, actions, **kwargs)
         q2 = self.critic2(observations, actions, **kwargs)
         return q1, q2
@@ -158,7 +185,13 @@ class VCritic(nnx.Module):
         use_layer_norm: bool = False,
         dropout_rate: float = 0.0,
         torch_init: bool = False,
-    ):
+        vision: Optional[Mapping] = None,
+        columns: Optional[Sequence[Sequence[int]]] = None,
+    ) -> None:
+        self.columns = column_ranges(columns)
+        self.encoder, in_features = vision_encoder(
+            vision, in_features, self.columns, rngs=rngs
+        )
         self.mlp = MLPBlock(
             in_features,
             features,
@@ -175,5 +208,8 @@ class VCritic(nnx.Module):
         self.output_layer = nnx.Linear(self.mlp.out_features, 1, rngs=rngs, **head)
 
     def __call__(self, observations: jnp.ndarray, training: bool = False) -> jnp.ndarray:
+        observations = read_columns(observations, self.columns)
+        if self.encoder is not None:
+            observations = self.encoder(observations)
         x = self.mlp(observations, training=training)
         return self.output_layer(x)
