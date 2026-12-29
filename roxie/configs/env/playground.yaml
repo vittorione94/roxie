@@ -16,6 +16,9 @@ graph_mode: null
 # Needs `impl: warp` and a task with a vision mode (the Cartpoles); pair with the `vision` group.
 vision: false
 max_episode_steps: null
+# Physics drawn per training episode and shown only to the critic, as factors:
+# {mass: [0.8, 1.2], friction: [0.7, 1.3], strength: [0.8, 1.2]}
+randomize: null
 # impl: batch only; null takes every core this process may run on.
 num_threads: null
 seed: 0

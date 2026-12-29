@@ -1,5 +1,6 @@
 """Environment loading, MuJoCo adapters, and vector environment builders."""
 
+import copy
 import functools
 import math
 from collections.abc import Mapping
@@ -13,6 +14,7 @@ from mujoco_playground import registry
 
 from roxie.environment import functional
 from roxie.environment.functional import FuncEnv
+from roxie.environment.randomization import PhysicsRandomization
 from roxie.environment.vector import BatchVectorEnv, JaxVectorEnv
 
 
@@ -47,20 +49,67 @@ class PlaygroundFuncEnv(FuncEnv):
         ctrl_range = env.mj_model.actuator_ctrlrange
         self.action_space = functional.box(ctrl_range[:, 0], ctrl_range[:, 1])
         self.metadata = {"jax": True, "impl": impl}
+        self.randomization = None
+
+    def randomized(self, ranges, nominal: bool = False) -> "PlaygroundFuncEnv":
+        """This env with physics drawn per episode, which only the critic sees.
+
+        Args:
+            ranges: what `PhysicsRandomization` takes.
+            nominal: keep the task's own physics, but the same observation.
+        """
+        env = copy.copy(self)
+        env.randomization = PhysicsRandomization(ranges, self.mj_model, nominal)
+        width = functional.space_size(self.observation_space)
+        parts = self.observation_parts or {"state": width}
+        env.actor_reads = tuple(self.actor_reads or parts)
+        env.critic_reads = (*(self.critic_reads or parts), "physics")
+        env.observation_parts = {**parts, "physics": env.randomization.size}
+        env.observation_space = functional.unbounded_box(
+            width + env.randomization.size
+        )
+        return env
+
+    def _with_physics(self, factors, run):
+        """The state `run` returns on the scaled model, carrying the factors."""
+        # Playback finds a model's C physics by its identity, so keep it if we can.
+        if self.randomization.nominal:
+            state = run()
+        else:
+            # Swapped in while tracing, as playground's own randomization does.
+            model = self.env._mjx_model
+            self.env._mjx_model = model.replace(
+                **self.randomization.scaled_fields(model, factors)
+            )
+            try:
+                state = run()
+            finally:
+                self.env._mjx_model = model
+        return state.replace(info={**state.info, "physics": factors})
 
     def initial(self, rng, params=None):
-        return self.env.reset(rng)
+        if self.randomization is None:
+            return self.env.reset(rng)
+        # Folded in, not split off: evaluation starts where a plain run's does.
+        factors = self.randomization.draw(jax.random.fold_in(rng, 1))
+        return self._with_physics(factors, lambda: self.env.reset(rng))
 
     def transition(self, state, action, rng, params=None):
-        return self.env.step(state, action)
+        if self.randomization is None:
+            return self.env.step(state, action)
+        return self._with_physics(
+            state.info["physics"], lambda: self.env.step(state, action)
+        )
 
     def observation(self, state, rng, params=None):
-        if self._obs_keys is None:
-            return state.obs
-        return jnp.concatenate([
-            state.obs[key].reshape(-1).astype(jnp.float32)
-            for key in self._obs_keys
-        ])
+        obs = state.obs
+        if self._obs_keys is not None:
+            obs = jnp.concatenate([
+                obs[key].reshape(-1).astype(jnp.float32) for key in self._obs_keys
+            ])
+        if self.randomization is not None:
+            obs = jnp.concatenate([obs, state.info["physics"]])
+        return obs
 
     def reward(self, state, action, next_state, rng, params=None):
         return next_state.reward
@@ -357,8 +406,13 @@ def build_playground_env(
     vision: bool = False,
     max_episode_steps: int | None = None,
     num_threads: int | None = None,
+    randomize: Mapping[str, tuple[float, float]] | None = None,
 ) -> EnvBundle:
-    """Instantiates vectorized training and test drivers for `mujoco_playground` tasks."""
+    """Instantiates vectorized training and test drivers for `mujoco_playground` tasks.
+
+    `randomize` is what `PhysicsRandomization` takes. Only training episodes draw
+    their physics: evaluation and playback keep the task's, so scores compare.
+    """
     def load(nworld: int):
         return load_playground_env(
             env_name, impl=impl, naconmax=naconmax, njmax=njmax,
@@ -371,6 +425,9 @@ def build_playground_env(
     # Pixels come from warp's renderer, so a vision replay stays on warp.
     if mode == "play" and not vision:
         func_env.metadata["impl"] = "native"
+    if randomize:
+        test_func_env = test_func_env.randomized(randomize, nominal=True)
+        func_env = func_env.randomized(randomize, nominal=mode == "play")
     max_steps = int(max_episode_steps or env_cfg.episode_length)
     if impl == BATCH_IMPL:
         driver = functools.partial(BatchVectorEnv, num_threads=num_threads)

@@ -753,7 +753,10 @@ def test_one_task_of_a_multi_task_checkpoint_plays_back(tmp_path, rng_key):
     for name, k, width in (("narrow", 0, 2), ("wide", 1, 4)):
         play = load_policy(checkpoint, task_id=name, verbose=False)
         assert play.obs_size == 4 + 2
-        obs = play.observe(np.arange(width, dtype=np.float32) + 1.0)
+        state = play.func_env.initial(rng_key)
+        obs = play.observe(state)
+        np.testing.assert_array_equal(
+            obs[:width], play.func_env.observation(state, rng_key))
         np.testing.assert_array_equal(obs[width:4], 0.0)
         np.testing.assert_array_equal(obs[4:], np.eye(2)[k])
         action, _, _ = play.agent.select_action(obs[None], rng_key, evaluate=True)

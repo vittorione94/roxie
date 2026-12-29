@@ -39,9 +39,9 @@ class Playback:
         func_env: the unbatched functional environment.
         agent: the restored agent, ready for `select_action(..., evaluate=True)`.
         obs_size: width of the observation the agent was trained on.
-        observe: maps one world's observation to what the policy was trained
-            on; the identity for a single-task run, and for one task of a
-            multi-task run, padding to the trained width plus its one-hot.
+        observe: maps one world's state to the flat observation the policy was
+            trained on, for one task of a multi-task run padded to the trained
+            width with its one-hot.
     """
 
     cfg: Any
@@ -113,7 +113,7 @@ def _saved(checkpoint_path: str) -> dict[str, Any]:
 
 
 def _task_input(checkpoint_path: str, task: int, width: int):
-    """`(observe, obs_size)` feeding one task's world to a multi-task policy."""
+    """`(widen, obs_size)`, making one task's observation a multi-task policy's."""
     metadata = _saved(checkpoint_path)["metadata"]
     columns = tuple(map(column_ranges, metadata["task_columns"]))
     padded = max(stop for ranges in columns for _, stop in ranges)
@@ -125,15 +125,10 @@ def _task_input(checkpoint_path: str, task: int, width: int):
         )
     hot = np.eye(len(columns), dtype=np.float32)[task]
 
-    def observe(obs):
-        obs = jnp.asarray(obs, dtype=jnp.float32)
-        return np.concatenate([spread_columns(obs, columns[task], padded), hot])
+    def widen(obs):
+        return jnp.concatenate([spread_columns(obs, columns[task], padded), hot])
 
-    return observe, padded + len(columns)
-
-
-def _single_task(obs):
-    return obs
+    return widen, padded + len(columns)
 
 
 def resolve_single_world(cfg: Any) -> Any:
@@ -171,9 +166,15 @@ def _load_world(
     func_env = env.func_env
     obs_size = space_size(func_env.observation_space)
     action_size = space_size(func_env.action_space)
-    observe = _single_task
+    widen = None
     if task is not None:
-        observe, obs_size = _task_input(checkpoint_path, task, obs_size)
+        widen, obs_size = _task_input(checkpoint_path, task, obs_size)
+
+    @jax.jit
+    def observe(state):
+        obs = func_env.observation(state, jax.random.PRNGKey(0))
+        return obs if widen is None else widen(obs)
+
     saved = _saved(checkpoint_path)["hyperparams"]
     # A baseline has no networks to size.
     if "actor_columns" in saved:
@@ -287,16 +288,8 @@ def make_stepper(cfg: Any, func_env: Any, *, verbose: bool = True):
 
     key = jax.random.PRNGKey(0)
 
-    # The env state keeps a dict observation's groups apart; `obs` is swapped
-    # for the flat vector the policy was trained on.
-    @jax.jit
-    def reset(reset_key):
-        state = func_env.initial(reset_key)
-        return state.replace(obs=func_env.observation(state, key))
-
     @jax.jit
     def step(state, action):
-        state = func_env.transition(state, action, key)
-        return state.replace(obs=func_env.observation(state, key))
+        return func_env.transition(state, action, key)
 
-    return reset, step
+    return jax.jit(func_env.initial), step

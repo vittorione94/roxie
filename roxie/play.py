@@ -95,7 +95,7 @@ class _World:
     """One task as the viewer replays it.
 
     Attributes:
-        observe: maps the world's observation to what the policy trained on.
+        observe: maps the world's state to the observation its policy reads.
         ghost: the env's reference-pose overlay, or None.
         model: the model the viewer draws, which carries the ghost if any.
         data: the viewer's buffer for `model`.
@@ -235,7 +235,7 @@ def _build_world(play: playback.Playback, *, verbose: bool = True) -> _World:
 def _warm_up(world: _World, agent: Any, key: Any) -> None:
     """Runs one step of a world, so switching to it finds it all traced."""
     state = world.reset(key)
-    obs = jnp.expand_dims(world.observe(state.obs), axis=0)
+    obs = jnp.expand_dims(world.observe(state), axis=0)
     action, _noise, _extras = agent.select_action(obs, key, evaluate=True)
     jax.block_until_ready(world.step(state, action[0]).obs)
 
@@ -381,7 +381,7 @@ def _replay(
             data.qvel = state.data.qvel
         mujoco.mj_forward(world.model, data)
         if pixel_window is not None:
-            pixel_window.show(state.obs)
+            pixel_window.show(world.observe(state))
 
     state = None
     score = 0.0
@@ -431,7 +431,7 @@ def _replay(
             )
             perturbing = pert_active
 
-        obs_b = jnp.expand_dims(world.observe(state.obs), axis=0)
+        obs_b = jnp.expand_dims(world.observe(state), axis=0)
         action, _noise, _extras = agent.select_action(obs_b, key, evaluate=True)
 
         state = world.step(state, action[0])

@@ -29,7 +29,7 @@ class _State:
 def test_warming_up_runs_a_full_step_of_the_world(play):
     stepped = []
     world = play._World(
-        observe=lambda obs: obs, ghost=None, model=None, data=None, step_dt=0.01,
+        observe=lambda state: state.obs, ghost=None, model=None, data=None, step_dt=0.01,
         reset=lambda key: _State(),
         step=lambda state, action: stepped.append(action) or state,
         env_nq=0, env_nbody=0,

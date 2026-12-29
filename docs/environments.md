@@ -57,6 +57,29 @@ An env that sets none of these has one part, `state`, which both read. The vecto
 
 Playground tasks compute physics, observation, reward and termination in a single `step` call, so the accessors cannot recompute them independently without paying for the physics twice. [`PlaygroundFuncEnv`](../roxie/environment/loader.py) splits `FuncEnv`'s methods into the two that *make physics happen* (`initial`, `transition`), which call the wrapped env's `reset` and `step`, and the accessors that *answer questions about a state* by reading the field off an `mjx_env.State`. The robot tasks return a dict, whose entries become the observation's [parts](#writing-a-funcenv): the actor reads `state`, and the critic `privileged_state` alone, as in playground's own configs, since it repeats `state`.
 
+### Physics that changes between episodes
+
+Any Playground task can draw new physics for every training episode, on every backend:
+
+```bash
+uv run python roxie/train.py --config-name release/bench_sac 'env.randomize={mass: [0.8, 1.2], friction: [0.7, 1.3], strength: [0.8, 1.2]}'
+```
+
+| `env.randomize` | A factor of | Drawn |
+|---|---|---|
+| `mass` | a body's mass and inertia | one per body |
+| `friction` | the friction of every contact | one per world |
+| `strength` | the force of every actuator, and its limits | one per world |
+
+Factors are uniform in the range given, and whatever is left out stays as the task has it. They are data in the env state ([`PhysicsRandomization`](../roxie/environment/randomization.py)), so nothing recompiles.
+
+- **Only the critic sees them**, as a [part](#writing-a-funcenv) called `physics`, so the policy has to do well with all of them. `+env.critic_reads=[state]` takes them from the critic too.
+- **Evaluation and playback keep the task's own physics**, from the same starts as a run without `randomize`, so scores compare.
+- **An epoch reuses its draws.** New episodes come from the auto-reset pool, which holds one start per training world, physics included, and is rebuilt every epoch.
+- **MJX and Warp keep the constants MuJoCo derives from mass** (`body_invweight0` and the like) at the nominal model's, as Playground's own randomizers do. `impl: batch` recomputes them.
+
+Playground's own randomizers are not used: they exist for some robots only, and give each world one draw for the whole run.
+
 ## Bringing an already-batched env
 
 ```python

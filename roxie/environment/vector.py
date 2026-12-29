@@ -307,6 +307,13 @@ class BatchVectorEnv(JaxVectorEnv):
             name: np.full(self._spec[name].shape, np.nan, FLOAT)
             for name in _BATCH_CARRIED
         }
+        randomization = getattr(func_env, "randomization", None)
+        if randomization is not None and not randomization.nominal:
+            self._physics = np.full(
+                (self.num_envs, randomization.size), np.nan, FLOAT
+            )
+        else:
+            self._physics = None
         self._v_transition = self._transition
 
     def _field_shape(self, name: str) -> tuple[int, ...]:
@@ -316,7 +323,25 @@ class BatchVectorEnv(JaxVectorEnv):
             return (self.num_envs,)
         return shape[:-1] + (3, 3) if name.endswith("xmat") else shape
 
-    def _step_physics(self, carried, action):
+    def _load_physics(self, physics):
+        """Gives the worlds that drew new physics their own model values.
+
+        Returns:
+            Which worlds those are, as a mask.
+        """
+        redrawn = (physics != self._physics).any(axis=1)
+        ids = np.flatnonzero(redrawn)
+        if ids.size:
+            fields = self.func_env.randomization.scaled_fields(
+                self.func_env.mj_model, physics[ids], xp=np,
+            )
+            for name, values in fields.items():
+                self._batch.expand(name)[ids] = values
+            self._batch.set_const(ids)
+            self._physics[ids] = physics[ids]
+        return redrawn
+
+    def _step_physics(self, carried, action, physics=None):
         """Steps every world, reloading those the program moved since last time.
 
         The rows stay authoritative at float64 between steps. A world's carried
@@ -324,6 +349,8 @@ class BatchVectorEnv(JaxVectorEnv):
         replaced them: an auto-reset, a fresh reset, or a task editing `data`.
         """
         stale = np.zeros(self.num_envs, dtype=bool)
+        if physics is not None:
+            stale |= self._load_physics(np.asarray(physics))
         for name, value in carried.items():
             stale |= (np.asarray(value) != self._last[name]).reshape(
                 self.num_envs, -1,
@@ -350,7 +377,9 @@ class BatchVectorEnv(JaxVectorEnv):
         # Ordered: the rows are stateful, so steps must run in sequence with each
         # other and with the loop feeding them.
         fields = io_callback(
-            self._step_physics, self._spec, carried, action, ordered=True,
+            self._step_physics, self._spec, carried, action,
+            None if self._physics is None else state.info["physics"],
+            ordered=True,
         )
 
         def one(world, world_action, key, world_fields):
