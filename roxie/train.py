@@ -107,6 +107,7 @@ def main(cfg: DictConfig):
     publish_env_shapes(
         cfg.env, space_size(obs_space), space_size(act_space),
         pixel_shape=getattr(env, "pixel_shape", None),
+        privileged_size=getattr(env, "privileged_size", 0),
     )
 
     output_dir = HydraConfig.get().runtime.output_dir

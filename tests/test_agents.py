@@ -327,3 +327,23 @@ def test_the_saturation_penalty_reaches_every_deterministic_actor(name):
         f"{name}: pre_activation_coef 0 and 100 trained the actor to the same "
         f"weights, so the knob is dead for this agent"
     )
+
+
+@pytest.mark.parametrize("name", AGENTS)
+def test_only_the_critic_reads_the_privileged_columns(name):
+    seen = OBS - 3
+    agent, _ = harness.warmed(name, privileged_size=3)
+
+    def privileged_weights():
+        critic = getattr(agent.state.critic, "critic1", agent.state.critic)
+        return np.array(critic.mlp.hidden_layers[0].kernel[...])[seen:OBS]
+
+    before = privileged_weights()
+    agent.learn(jax.random.PRNGKey(0))
+    assert np.all(np.any(privileged_weights() != before, axis=1))
+
+    obs = jax.random.normal(jax.random.PRNGKey(1), (ENVS, OBS), jnp.float32)
+    act = lambda x: np.asarray(
+        agent.select_action(x, jax.random.PRNGKey(2), evaluate=True)[0])
+    np.testing.assert_array_equal(act(obs), act(obs.at[:, seen:].add(1.0)))
+    assert np.any(act(obs) != act(obs.at[:, seen - 1].add(1.0)))

@@ -265,8 +265,8 @@ def test_every_network_block_reads_the_vision_group(path):
     """A network block that does not read `vision` would leave that network
     blind under `/vision: cnn` while the rest of the agent sees — silently."""
     root = OmegaConf.create({
-        "env": {"obs_size": OBS, "action_size": 3, "obs_action_size": OBS + 3,
-                "parallel_envs": 2},
+        "env": {"obs_size": OBS, "critic_obs_size": OBS, "action_size": 3,
+                "obs_action_size": OBS + 3, "parallel_envs": 2},
         "agent": OmegaConf.load(path),
     })
     blind = OmegaConf.to_container(root.agent, resolve=True)

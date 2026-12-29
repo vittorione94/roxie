@@ -39,7 +39,10 @@ OBS, ACT, ENVS = 8, 3, 8
 WARMUP_ITERS = 8
 
 
-def agent_config(name: str, *, vision=None, obs_size: int = OBS, **hyperparams):
+def agent_config(
+    name: str, *, vision=None, obs_size: int = OBS, privileged_size: int = 0,
+    **hyperparams,
+):
     """The shipped config for `name`, shrunk to what a CPU test can drive.
 
     `vision` is the top-level block a launchable's `/vision` group selection
@@ -49,7 +52,8 @@ def agent_config(name: str, *, vision=None, obs_size: int = OBS, **hyperparams):
     root = {
         "env": {
             "parallel_envs": ENVS,
-            "obs_size": obs_size,
+            "obs_size": obs_size - privileged_size,
+            "critic_obs_size": obs_size,
             "action_size": ACT,
             "obs_action_size": obs_size + ACT,
         },
@@ -90,9 +94,15 @@ def agent_config(name: str, *, vision=None, obs_size: int = OBS, **hyperparams):
     return cfg
 
 
-def build(name: str, *, vision=None, obs_size: int = OBS, **hyperparams):
+def build(
+    name: str, *, vision=None, obs_size: int = OBS, privileged_size: int = 0,
+    **hyperparams,
+):
     """Construct the agent `name` the way `train.py` does."""
-    cfg = agent_config(name, vision=vision, obs_size=obs_size, **hyperparams)
+    cfg = agent_config(
+        name, vision=vision, obs_size=obs_size, privileged_size=privileged_size,
+        **hyperparams,
+    )
     kwargs = dict(
         env_obs_size=obs_size,
         env_action_size=ACT,

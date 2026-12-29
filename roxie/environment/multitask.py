@@ -181,6 +181,11 @@ class MultiTaskEnv:
 
     def __init__(self, envs: dict):
         self.envs = tuple(envs.values())
+        if any(getattr(env, "privileged_size", 0) for env in self.envs):
+            raise ValueError(
+                "a multi-task observation ends in the task's one-hot, so its "
+                "tasks cannot end theirs in columns only the critic reads"
+            )
         self.layout = TaskLayout(
             envs, [env.num_envs for env in self.envs],
             [functional.space_size(env.single_observation_space)

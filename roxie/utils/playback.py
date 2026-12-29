@@ -177,6 +177,7 @@ def _load_world(
     publish_env_shapes(
         cfg.env, obs_size, action_size,
         pixel_shape=getattr(func_env, "pixel_shape", None),
+        privileged_size=getattr(func_env, "privileged_size", 0),
     )
 
     return {

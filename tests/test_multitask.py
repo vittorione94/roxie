@@ -155,6 +155,13 @@ def test_tasks_must_share_an_action_space():
         )
 
 
+def test_tasks_cannot_end_in_critic_only_columns():
+    env = JaxVectorEnv(CounterEnv(), 2)
+    env.privileged_size = 1
+    with pytest.raises(ValueError, match="only the critic reads"):
+        MultiTaskEnv({"a": env})
+
+
 def test_weights_must_name_known_tasks():
     with pytest.raises(ValueError, match="unknown"):
         _toy(weights={"narrow": 1, "nope": 2})

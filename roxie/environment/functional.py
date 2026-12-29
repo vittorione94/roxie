@@ -30,12 +30,15 @@ class FuncEnv(Generic[StateType, ObsType, ActType, ParamsType]):
         pixel_shape: `(H, W, C)` of an image leading the flat observation,
           flattened row-major; `None` for an env without pixels. See
           `roxie.models.vision`.
+        privileged_size: how many of the observation's last columns only the
+          critic reads, such as the physics a randomized episode drew.
     """
 
     observation_space: spaces.Space
     action_space: spaces.Space
     metadata: dict[str, Any] = {"jax": True}
     pixel_shape: tuple[int, ...] | None = None
+    privileged_size: int = 0
 
     def initial(self, rng: Any, params: ParamsType | None = None) -> StateType:
         """Generates the start state of a fresh episode."""

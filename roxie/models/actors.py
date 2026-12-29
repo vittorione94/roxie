@@ -136,7 +136,12 @@ def deterministic_action(output) -> jnp.ndarray:
 
 
 class DeterministicActor(nnx.Module):
-    """MLP deterministic policy squashed into [-1, 1] via tanh."""
+    """MLP deterministic policy squashed into [-1, 1] via tanh.
+
+    Attributes:
+        in_features: how many leading observation columns it reads. The rest
+          are the critic's alone (`FuncEnv.privileged_size`).
+    """
 
     def __init__(
         self,
@@ -154,6 +159,7 @@ class DeterministicActor(nnx.Module):
         self.use_layer_norm = use_layer_norm
         self.activation_fn = activation_fn
         self.action_dim = action_dim
+        self.in_features = in_features
         self.encoder, in_features = vision_encoder(vision, in_features, rngs=rngs)
 
         hidden_layers = []
@@ -182,6 +188,7 @@ class DeterministicActor(nnx.Module):
 
     def forward(self, x: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Computes a single forward pass, returning `(action, pre_activation)`."""
+        x = x[..., : self.in_features]
         if self.encoder is not None:
             x = self.encoder(x)
         for i, layer in enumerate(self.hidden_layers):
@@ -198,7 +205,12 @@ class DeterministicActor(nnx.Module):
 
 
 class StochasticActor(nnx.Module):
-    """MLP stochastic policy outputting a `TanhNormal` or a `ClippedNormal`."""
+    """MLP stochastic policy outputting a `TanhNormal` or a `ClippedNormal`.
+
+    Attributes:
+        in_features: how many leading observation columns it reads. The rest
+          are the critic's alone (`FuncEnv.privileged_size`).
+    """
 
     def __init__(
         self,
@@ -232,6 +244,7 @@ class StochasticActor(nnx.Module):
         self.state_dependent_std = state_dependent_std
         self.squash = squash
         self.log_std_param = log_std_param
+        self.in_features = in_features
         self.encoder, in_features = vision_encoder(vision, in_features, rngs=rngs)
 
         hidden_layers = []
@@ -284,6 +297,7 @@ class StochasticActor(nnx.Module):
             )
 
     def __call__(self, x: jnp.ndarray) -> TanhNormal:
+        x = x[..., : self.in_features]
         if self.encoder is not None:
             x = self.encoder(x)
         for i, layer in enumerate(self.hidden_layers):

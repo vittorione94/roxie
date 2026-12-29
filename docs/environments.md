@@ -41,6 +41,8 @@ The driver only carries the value: it takes one from `init_params`, passes it to
 
 **`teacher_observation` is what a teacher sees**, for a run that [learns from one](training.md#from-a-teacher). It must return the `observation` of the env the teacher trained in, so a student env is usually the teacher's env with the old `observation` renamed and a narrower one in its place. It takes the same arguments and defaults to `observation`. Actions must mean the same in both envs.
 
+**`privileged_size` keeps the end of the observation from the policy.** That many of its last columns reach the critic alone, in training, evaluation and playback alike. It is for what a simulator knows and a robot does not, such as the physics an episode drew under domain randomization: the critic can tell the draws apart, and the policy has to act well in all of them. Several tasks at once cannot have such columns, as their observation ends in the task's one-hot.
+
 **Per-step metrics ride in `transition_info` under `"metrics"`.** The trainer means them over an epoch and logs them as `train/<key>`.
 
 ### Adapting a monolithic-step env
@@ -82,7 +84,7 @@ def build_my_env(
 
 The three injected arguments are supplied by [`loader.build_env`](../roxie/environment/loader.py), not by the yaml, and override any same-named key in it. `num_envs`/`test_episodes` are trainer quantities — the same env definition is driven at `env.parallel_envs` worlds for training and at `trainer.test_episodes` for evaluation, and injecting them stops the eval pool from drifting out of step with the eval loop. `mode` lets a builder apply playback-specific tweaks.
 
-Everything else under `env:` is a keyword argument, so a stale key fails at launch. The exceptions are `loader.TRAINER_ENV_KEYS` — `parallel_envs`, `test_episodes`, `viewer`, `player`, and the `obs_size`/`action_size`/`obs_action_size`/`pixel_shape` that `publish_env_shapes` writes back into the block for the agent yaml to interpolate — which roxie consumes itself and strips before instantiating. Which hardware the physics runs on is `runtime.device`, applied long before a builder exists ([backends.md](backends.md#where-the-run-runs)). [`tests/test_env_configs.py`](../tests/test_env_configs.py) pins a config against its builder's signature in both directions.
+Everything else under `env:` is a keyword argument, so a stale key fails at launch. The exceptions are `loader.TRAINER_ENV_KEYS` — `parallel_envs`, `test_episodes`, `viewer`, `player`, and the `obs_size`/`critic_obs_size`/`action_size`/`obs_action_size`/`pixel_shape` that `publish_env_shapes` writes back into the block for the agent yaml to interpolate — which roxie consumes itself and strips before instantiating. Which hardware the physics runs on is `runtime.device`, applied long before a builder exists ([backends.md](backends.md#where-the-run-runs)). [`tests/test_env_configs.py`](../tests/test_env_configs.py) pins a config against its builder's signature in both directions.
 
 The shipped builder is `build_playground_env` in [`roxie/environment/loader.py`](../roxie/environment/loader.py), with a config-group file in [`roxie/configs/env/`](../roxie/configs/env/) — a complete `env:` block an experiment pulls in and overrides:
 

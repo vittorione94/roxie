@@ -50,6 +50,7 @@ def _build(agent_cfg):
             "env": {
                 "parallel_envs": ENVS,
                 "obs_size": OBS,
+                "critic_obs_size": OBS,
                 "action_size": ACT,
                 "obs_action_size": OBS + ACT,
             },

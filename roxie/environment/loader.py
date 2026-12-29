@@ -266,6 +266,7 @@ TRAINER_ENV_KEYS = frozenset({
     "viewer",
     "player",
     "obs_size",
+    "critic_obs_size",
     "action_size",
     "obs_action_size",
     "pixel_shape",
@@ -277,10 +278,16 @@ def publish_env_shapes(
     obs_size: int,
     action_size: int,
     pixel_shape: tuple[int, ...] | None = None,
+    privileged_size: int = 0,
 ) -> None:
-    """Writes the observation, action and pixel shapes into the env block."""
+    """Writes the shapes the network blocks interpolate into the env block.
+
+    `obs_size` counts every column; the block's own `obs_size` is the actor's
+    width, which leaves the last `privileged_size` of them out.
+    """
     with open_dict(cfg_env):
-        cfg_env.obs_size = int(obs_size)
+        cfg_env.obs_size = int(obs_size) - int(privileged_size)
+        cfg_env.critic_obs_size = int(obs_size)
         cfg_env.action_size = int(action_size)
         cfg_env.obs_action_size = int(obs_size) + int(action_size)
         cfg_env.pixel_shape = (

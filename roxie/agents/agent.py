@@ -471,6 +471,7 @@ class Agent(abc.ABC):
             # Per-actuator lists, not just the first actuator's bounds.
             "action_low": serialize_bound(self.action_low),
             "action_high": serialize_bound(self.action_high),
+            "actor_obs_size": self.state.actor.in_features,
             # What `Agent.load` needs to size per-task statistics again.
             **({} if self.task_counts is None
                else {"task_counts": list(self.task_counts)}),
