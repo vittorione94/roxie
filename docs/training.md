@@ -95,7 +95,21 @@ Equal `init_value` and `end_value` give a fixed mix.
 - **`train/<agent>/imitation_loss`** is the distance left to the teacher. `train/loss/actor` is the blend.
 - **PPO's gradient grows as its policy's std shrinks**, and the imitation gradient does not, so with a small `init_std` even a low `w` can drown imitation out. If `imitation_loss` stops falling, raise `init_std` or lower `w`.
 - **Set `agent.hyperparams.target_kl: null` on PPO**, or its early stop reads imitation as a policy moving too fast. Imitation does not train the std, so choose `init_std` and `entropy_coef` for how much the student should explore.
+- **Not together with [hindsight replay](#hindsight-replay)**, which rewrites the goal a stored label was given for. Asking for both is refused.
 - **A student's checkpoint does not hold its teacher.** Playing it needs only the checkpoint; resuming it needs the teacher's run too.
+
+## Hindsight replay
+
+[Hindsight Experience Replay](https://arxiv.org/abs/1707.01495) teaches from failed episodes by replaying them as if a goal they did reach had been the one intended. It needs an env that declares its [goals](environments.md#goals) and an off-policy agent; `train.py` refuses anything else at launch.
+
+```bash
+uv run python roxie/train.py --config-name hindsight/reacher_ddpg
+uv run python roxie/train.py --config-name hindsight/reacher_ddpg '~hindsight'   # without it
+```
+
+[`roxie/configs/hindsight/her.yaml`](../roxie/configs/hindsight/her.yaml) has two knobs. `goals_per_transition` is the paper's `k`: of every `k + 1` transitions drawn, `k` get a hindsight goal on average. `strategy` picks it: `future` from what the episode achieved from that step on, `final` from its last step.
+
+The paper stores a copy of each transition per goal. Here the replay keeps one, and [`HindsightGoals`](../roxie/utils/hindsight.py) relabels at draw time. It builds on the multi-task replay: a row is one world's stream and holds one task, so the row gives the goal's columns and reward, and the slots after a step are its future. Task weights and curricula work unchanged, and tasks without a goal are replayed as collected.
 
 ## Resume
 

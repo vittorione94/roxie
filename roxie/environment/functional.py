@@ -6,6 +6,7 @@ Provides `FuncEnv`, a structurally compatible equivalent to
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, Callable, Generic, TypeVar
 
 import jax
@@ -17,6 +18,26 @@ StateType = TypeVar("StateType")
 ObsType = TypeVar("ObsType")
 ActType = TypeVar("ActType")
 ParamsType = TypeVar("ParamsType")
+
+
+@dataclasses.dataclass(frozen=True)
+class GoalSpec:
+    """Where a goal-conditioned env keeps its goal, and what reaching it pays.
+
+    The goal must appear in no other observation column, end no episode, and
+    set the whole reward: hindsight replay rewrites those columns and that
+    reward, and nothing else.
+
+    Attributes:
+        achieved: observation columns holding the goal the state satisfies.
+        desired: observation columns holding the goal being pursued.
+        reward: `(achieved, desired) -> scalar`, for the state a step lands on;
+          the env's own reward must be this function.
+    """
+
+    achieved: tuple[int, ...]
+    desired: tuple[int, ...]
+    reward: Callable[[jax.Array, jax.Array], jax.Array]
 
 
 class FuncEnv(Generic[StateType, ObsType, ActType, ParamsType]):
@@ -35,6 +56,7 @@ class FuncEnv(Generic[StateType, ObsType, ActType, ParamsType]):
           observation, in order; `None` for one part, called `state`.
         actor_reads: the parts the actor sees; `None` for all of them.
         critic_reads: the parts the critic sees; `None` for all of them.
+        goal: the `GoalSpec` of a goal-conditioned env; `None` for any other.
     """
 
     observation_space: spaces.Space
@@ -44,6 +66,7 @@ class FuncEnv(Generic[StateType, ObsType, ActType, ParamsType]):
     observation_parts: dict[str, int] | None = None
     actor_reads: tuple[str, ...] | None = None
     critic_reads: tuple[str, ...] | None = None
+    goal: GoalSpec | None = None
 
     def initial(self, rng: Any, params: ParamsType | None = None) -> StateType:
         """Generates the start state of a fresh episode."""

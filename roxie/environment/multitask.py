@@ -16,6 +16,7 @@ Steering what the learner trains on is the replay's job instead
 like any other env to the rollout, the agents and the replay.
 """
 
+import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -75,6 +76,20 @@ def spread_columns(
         out = out.at[..., a:b].set(obs[..., start:start + b - a])
         start += b - a
     return out
+
+
+def spread_goal(
+    goal: functional.GoalSpec | None, columns: Sequence[Sequence[int]]
+) -> functional.GoalSpec | None:
+    """A task's goal, at the columns `spread_columns` moves its own ones to."""
+    if goal is None:
+        return None
+    moved = np.concatenate([np.arange(a, b) for a, b in columns])
+    return dataclasses.replace(
+        goal,
+        achieved=tuple(moved[list(goal.achieved)].tolist()),
+        desired=tuple(moved[list(goal.desired)].tolist()),
+    )
 
 
 class TaskLayout:
@@ -215,6 +230,8 @@ class MultiTaskEnv:
         task_names: The tasks, in one-hot order.
         task_counts: Each task's number of worlds.
         task_ids: Each world's task.
+        goals: Each task's `GoalSpec`, at its columns in the padded
+            observation, or None for a task without goals.
         num_envs: The batch width, every task's worlds together.
     """
 
@@ -245,6 +262,10 @@ class MultiTaskEnv:
         self.task_names = self.layout.names
         self.task_counts = self.layout.counts
         self.task_ids = self.layout.task_ids
+        self.goals = tuple(
+            spread_goal(env.goals[0], columns)
+            for env, columns in zip(self.envs, self.layout.columns)
+        )
         self.num_envs = int(sum(self.task_counts))
         self.single_action_space = _shared_action_space(self.envs)
         self.single_observation_space = functional.unbounded_box(
